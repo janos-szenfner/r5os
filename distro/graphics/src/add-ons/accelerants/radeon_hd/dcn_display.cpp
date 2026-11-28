@@ -452,17 +452,26 @@ dcn_probe_locked()
 
 	bool started = false;
 	uint32 found = 0;
+	uint32 dpFound = 0;
 	for (uint32 id = 0; id < ATOM_MAX_SUPPORTED_DEVICE && !dcn_is_off(); id++) {
 		connector_info* connector = gConnector[id];
 		if (connector == NULL || !connector->valid)
 			continue;
 		uint32 type = connector->type;
+		const dcn_records& records = sRecords[id];
+		if (type == VIDEO_CONNECTOR_DP) {
+			dpFound++;
+			DCNLOG("connector %" B_PRIu32 ": DP (hpd %s 0x%x, i2c/aux %s 0x%x;"
+				" AUX/link training/Alt Mode not implemented yet)\n",
+				id, records.hasHpd ? "yes" : "no", records.hpdPin,
+				records.hasI2c ? "yes" : "no", records.i2cId);
+			continue;
+		}
 		if (type != VIDEO_CONNECTOR_HDMIA && type != VIDEO_CONNECTOR_HDMIB
 			&& type != VIDEO_CONNECTOR_DVID && type != VIDEO_CONNECTOR_DVII)
 			continue;
 		found++;
 
-		const dcn_records& records = sRecords[id];
 		dcn_connector_state state;
 		edid1_info edid;
 		memset(&state, 0, sizeof(state));
@@ -490,8 +499,11 @@ dcn_probe_locked()
 		if (status != B_OK)
 			dcn_switch_off("the HDMI head did not start");
 	}
-	if (found == 0)
-		DCNLOG("no HDMI or DVI connector in the VBIOS\n");
+	if (found == 0 && dpFound == 0)
+		DCNLOG("no HDMI, DVI or DP connector in the VBIOS\n");
+	else if (found == 0)
+		DCNLOG("no HDMI or DVI connector in the VBIOS (%" B_PRIu32
+			" DP connector(s) logged)\n", dpFound);
 }
 
 

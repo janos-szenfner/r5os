@@ -8,6 +8,23 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-28 - Display: round 4 Linux DMU trace (PSP DMUB gap), green_sardine_dmcub.bin check, and DP connector logging
+
+- Problem (round 3 Option B, Arch Linux 2026.11.01 live USB on the 5625U, `generated/hdmi-handover/round-3.md`):
+  - On the same 5625U (`1002:15e7`, HP `103c:8a31`), Linux `amdgpu` read `DC_PINSTRAPS` (BAR5 byte `0x17500`) = `0x00008000` in 39.5 µs (no timeout), with `MP1 C2PMSG_90 = 0x1`, `Loading DMUB firmware via PSP: version=0x0101002B`, `DMUB hardware initialized: version=0x0101002B`, and DRM connectors `DP-1`, `DP-2`, `HDMI-A-1`.
+  - This rules out an HP firmware register firewall: the DMU answers at the same BAR5 address once Linux's initialization runs.
+- Analysis (Linux `v6.12` trace in `docs/DISPLAY-DCN.md`):
+  - Traced `amdgpu_discovery_set_ip_blocks()` (`amdgpu_discovery.c:2888-2958`) → `amdgpu_device_ip_init()` (`amdgpu_device.c:2787-2850`): `dm_sw_init()` → `dm_dmub_sw_init()` (`amdgpu_dm.c:2338-2455`) registers `amdgpu/green_sardine_dmcub.bin` (`AMDGPU_UCODE_ID_DMCUB`), then `amdgpu_device_fw_loading()` → `psp_hw_init()` (`amdgpu_psp.c:2961-2982`) → `psp_load_non_psp_fw()` (`amdgpu_psp.c:2805-2868`) submits `GFX_CMD_ID_LOAD_IP_FW` for `GFX_FW_TYPE_DMUB` (`51`, `amdgpu_psp.c:2531-2532`, `psp_gfx_if.h`) **before** `dm_hw_init()` → `dc_create()` (`amdgpu_dm.c:1950`) → `dcn21_resource_construct()` (`dcn21_resource.c:1392`) → `read_pipe_fuses()` / `read_dce_straps()` (`dcn21_resource.c:1084`). `dm_dmub_hw_init()` runs only *after* `dc_create()` (`amdgpu_dm.c:1995`).
+  - Compared with R5's `radeon_psp_load_engines()` (`gfx9_start.cpp:866-1160`): R5 already initializes the PSP v12 GPCOM ring, runs `SETUP_TMR` (4 MiB), loads CE/PFP/ME/MEC/RLC, lands scratch `0xDEADBEEF`, and leaves `sPspRingLive = true`, but does **not** load `GFX_FW_TYPE_DMUB` (`51`).
+  - Per `AGENTS.md` ("GFX9 ring on GC 9.3"), no PSP code was changed yet. Designed a separate opt-in step (`dcn_psp_dmub true`, off by default) running *after* the unchanged GFX9 sequence lands `0xDEADBEEF`, and checked `green_sardine_dmcub.bin` from `linux-firmware` (`121,608` bytes, `ucode_version 0x0101002B`, `ucode_array_offset_bytes 256`, `inst_const_bytes 121352`, SHA-256 `1c9d74c58dd14dacd6d4a330dcf9820b2263d6a7d39fa54c826636a797b4b6a8`, `LICENSE.amdgpu`) — awaiting owner OK before touching PSP or adding the blob.
+- Change:
+  - `dcn_display.cpp`: `dcn_probe_locked()` now also logs external `VIDEO_CONNECTOR_DP` connectors (e.g. USB-C `DP-1`/`DP-2`) with their VBIOS HPD and I2C/AUX records without running AUX, link training, or modeset.
+  - `docs/DISPLAY-DCN.md`: recorded Round 3 Option B results, the full Linux `v6.12` probe-to-`read_dce_straps()` trace, R5 PSP comparison, proposed opt-in `dcn_psp_dmub` design + `green_sardine_dmcub.bin` details, and a new **DP over USB-C, next** section.
+- Tested:
+  - `scripts/build-locked.sh` in WSL from `R5OS-hdmi-gemini`: `jam_exit=0`, `mesa_exit=0`, `ok egl vendor`.
+  - QEMU/KVM (`-cpu host -smp 2`, private copy of `r5-os.image`): booted cleanly to 1280×800 rendered screen (`nonblack=1023992/1024000`, no AMD GPU in QEMU).
+- Limits: PSP DMUB load is designed only (not implemented or tested on the 5625U yet) pending owner approval for the PSP addition and `green_sardine_dmcub.bin`.
+
 ## 2026-11-28 - Display: round 3 ranked DMU analysis, read-only discovery/SMN/seg3 probes, and Linux live USB comparison plan
 
 - Problem (round 2 stick, `43ecd0a501`, `generated/hdmi-logs/round-2-boots-0-3.syslog`):
