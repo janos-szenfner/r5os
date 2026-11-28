@@ -212,6 +212,28 @@ device_ioctl(void* data, uint32 op, void* buffer, size_t bufferLength)
 				return B_BAD_ADDRESS;
 			return B_OK;
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+		case RADEON_R5_LOAD_DMUB:
+		{
+			if (buffer == NULL || bufferLength != sizeof(radeon_r5_load_dmub))
+				return B_BAD_VALUE;
+			radeon_r5_load_dmub req;
+			if (user_memcpy(&req, buffer, sizeof(req)) < B_OK)
+				return B_BAD_ADDRESS;
+			if (req.magic != RADEON_PRIVATE_DATA_MAGIC)
+				return B_BAD_VALUE;
+			mutex_lock(&gLock);
+			status_t status = r5_gfx9_kernel_load_dmub(*info, &req.version,
+				&req.psp_status, &req.fence_seen, &req.already_run);
+			mutex_unlock(&gLock);
+			if (user_memcpy(buffer, &req, sizeof(req)) < B_OK)
+				return B_BAD_ADDRESS;
+			return status;
+		}
+// SPDX-SnippetEnd
+
 		default:
 			TRACE("%s: ioctl() unknown message %" B_PRIu32 " (length = %ld)\n",
 				__func__, op, bufferLength);

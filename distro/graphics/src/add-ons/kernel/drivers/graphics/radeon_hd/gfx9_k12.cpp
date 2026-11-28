@@ -2805,3 +2805,87 @@ r5_gfx9_fault_status(uint32* status)
 	kwrite(sInfo, gc_byte(mmVM_L2_PROTECTION_FAULT_CNTL), cntl | 1u);
 	return 1;
 }
+
+
+/* Opt-in PSP DMUB load on explicit accelerant request (RADEON_R5_LOAD_DMUB).
+ * Never run from radeon_hd_init so a hang cannot loop in the kernel: the
+ * accelerant arms its fsynced crash marker (path-psp-dmub) first. Allowed
+ * only after the unchanged GFX9 start landed 0xDEADBEEF and the PSP GPCOM
+ * ring is live, and at most once per boot. Caller holds gLock. */
+status_t
+r5_gfx9_kernel_load_dmub(radeon_info& info, uint32* _version,
+	uint32* _pspStatus, uint32* _fenceSeen, uint32* _alreadyRun)
+{
+	static bool sDmubAttempted = false;
+	static status_t sDmubResult = B_NO_INIT;
+	static uint32 sDmubVersion = 0;
+	static uint32 sDmubPspStatus = 0;
+	static uint32 sDmubFenceSeen = 0;
+
+	if (_version != NULL)
+		*_version = 0;
+	if (_pspStatus != NULL)
+		*_pspStatus = 0;
+	if (_fenceSeen != NULL)
+		*_fenceSeen = 0;
+	if (_alreadyRun != NULL)
+		*_alreadyRun = 0;
+
+	if (sDmubAttempted) {
+		if (_version != NULL)
+			*_version = sDmubVersion;
+		if (_pspStatus != NULL)
+			*_pspStatus = sDmubPspStatus;
+		if (_fenceSeen != NULL)
+			*_fenceSeen = sDmubFenceSeen;
+		if (_alreadyRun != NULL)
+			*_alreadyRun = 1;
+		return sDmubResult;
+	}
+
+	if (info.pci == NULL || sInfo != &info || !sGfx9Started
+		|| !r5_gfx9_ring_ready()) {
+		knote("PSP DMUB load refused: GFX9 start not ready");
+		return B_NOT_INITIALIZED;
+	}
+
+	const char* stem = r5_gfx9_fw_stem_for(info.pci->device_id);
+	if (stem == NULL) {
+		knote("PSP DMUB load refused: unknown PCI id 0x%x",
+			(unsigned)info.pci->device_id);
+		return B_NOT_SUPPORTED;
+	}
+
+	char name[48];
+	snprintf(name, sizeof(name), "%s_dmcub.bin", stem);
+	const char* expected = r5_gfx9_firmware_sha256(name);
+	if (expected == NULL) {
+		knote("PSP DMUB load refused: %s not in firmware table", name);
+		return B_NOT_SUPPORTED;
+	}
+
+	size_t bytes = 0;
+	uint8* blob = kfirmware(NULL, name, &bytes);
+	if (blob == NULL) {
+		knote("PSP DMUB firmware %s missing", name);
+		return B_ENTRY_NOT_FOUND;
+	}
+	if (!r5_sha256_matches(blob, bytes, expected)) {
+		knote("PSP DMUB firmware %s sha256 mismatch", name);
+		free(blob);
+		return B_BAD_DATA;
+	}
+
+	sDmubAttempted = true;
+	sDmubResult = r5_gfx9_psp_load_dmub(blob, bytes, &sDmubVersion,
+		&sDmubPspStatus, &sDmubFenceSeen);
+	free(blob);
+
+	if (_version != NULL)
+		*_version = sDmubVersion;
+	if (_pspStatus != NULL)
+		*_pspStatus = sDmubPspStatus;
+	if (_fenceSeen != NULL)
+		*_fenceSeen = sDmubFenceSeen;
+	return sDmubResult;
+}

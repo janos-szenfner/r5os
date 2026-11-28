@@ -96,6 +96,8 @@ The ring is off unless `/boot/home/config/settings/kernel/drivers/radeon_hd` con
 
 Tested: the 08:11 stick, the repeat boot, boot 1 on 5 Nov 2026 with `gfx9_ring true` (`GFX9 ring contract verified`, `fence landed`), and boot 2 the same morning without that file (`GFX9 ring off`, no mode 2, no PSP load). Changing this sequence requires a new boot on the 5625U that lands the fence, recorded in CHANGELOG.md.
 
+**Opt-in PSP DMUB load (not part of the fixed GFX9 sequence, pending 5625U boot):** The fixed sequence above and its firmware list are unchanged. When `/boot/home/config/settings/kernel/drivers/radeon_hd` sets `dcn_psp_dmub true` (off by default), the `radeon_hd` accelerant first arms its fsynced crash marker (`path-psp-dmub`) and then calls the additive kernel ioctl `RADEON_R5_LOAD_DMUB`. The kernel accepts that call at most once per boot, only after the unchanged GFX9 start above has landed scratch `0xDEADBEEF` and while the PSP GPCOM ring and TMR are live, checks the SHA-256 of `green_sardine_dmcub.bin` (`r5_gfx9_firmware.h`), stages `inst_const_bytes` (`121,352` bytes at offset `256`) in VRAM, and submits one `GFX_CMD_ID_LOAD_IP_FW` (`GFX_FW_TYPE_DMUB = 51`) via `r5_gfx9_psp_load_dmub()`. The contract above will only be updated after a 5625U boot verifies both `0xDEADBEEF` and DMUB load (`docs/DISPLAY-DCN.md`, round 5).
+
 ## GFX9 workload on GC 9.3 (fixed)
 
 This runs only after the fence above is `0xDEADBEEF`. The first ring, its registers, the PSP load and the firmware blobs stay as they are. The next packets are written at the current write pointer, over the type-2 padding. A submission that passes the end of the 4 KiB ring wraps. The index and the space check are in `GFX9 kernel on GC 9.3 (fixed)`.

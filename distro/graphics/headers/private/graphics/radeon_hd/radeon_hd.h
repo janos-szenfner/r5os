@@ -345,7 +345,12 @@ enum {
 
 	RADEON_GET_DEVICE_NAME,
 	RADEON_ALLOCATE_GRAPHICS_MEMORY,
-	RADEON_FREE_GRAPHICS_MEMORY
+	RADEON_FREE_GRAPHICS_MEMORY,
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	RADEON_R5_LOAD_DMUB
+// SPDX-SnippetEnd
 };
 
 // retrieve the area_id of the kernel/accelerant shared info
@@ -353,6 +358,20 @@ struct radeon_get_private_data {
 	uint32	magic;				// magic number
 	area_id	shared_info_area;
 };
+
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+// Opt-in PSP DMUB firmware load (GFX_FW_TYPE_DMUB = 51), requested by the
+// accelerant after arming its crash marker so a hang never loops in the kernel.
+struct radeon_r5_load_dmub {
+	uint32	magic;				// RADEON_PRIVATE_DATA_MAGIC
+	uint32	version;			// out: DMCUB ucode_version (e.g. 0x0101002B)
+	uint32	psp_status;			// out: PSP command status (0 = OK)
+	uint32	fence_seen;			// out: PSP fence readback
+	uint32	already_run;		// out: 1 if already attempted this boot
+};
+// SPDX-SnippetEnd
 
 // allocate graphics memory
 struct radeon_allocate_graphics_memory {

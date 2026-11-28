@@ -8,6 +8,25 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-28 - Display: round 5 opt-in PSP DMUB load via crash-marked ioctl (dcn_psp_dmub) and green_sardine_dmcub.bin
+
+- Problem (round 4 trace, `2133b89c8a`):
+  - Arch Linux live USB proved the 5625U DMU answers (`DC_PINSTRAPS 0x00008000` in 39.5 µs) once Linux loads `green_sardine_dmcub.bin` (`0x0101002B`, `GFX_FW_TYPE_DMUB = 51`) through the PSP before `dc_create()` → `read_dce_straps()`.
+  - Running an experimental PSP load from `radeon_hd_init()` on a setting would risk a kernel crash loop with no crash marker.
+- Change (with owner OK for the opt-in PSP DMUB step and unmodified `green_sardine_dmcub.bin`):
+  - Firmware packaging: added unmodified `distro/firmware/amdgpu/green_sardine_dmcub.bin` (`0x0101002B`, 121,608 bytes, SHA-256 `1c9d74c58dd14dacd6d4a330dcf9820b2263d6a7d39fa54c826636a797b4b6a8`, `LICENSE.amdgpu`) and wired it into `scripts/apply-amdgpu-fw.py`, `r5_gfx9_firmware.h`, `THIRD_PARTY_NOTICES.md`, and `docs/LICENSING.md` (`kR5Gfx9FirmwareParts[]` unchanged so the fixed GFX9 start is untouched).
+  - Additive PSP load & kernel ioctl (no kernel crash loop):
+    - `gfx9_start.cpp` / `gfx9_start.h`: added `r5_gfx9_psp_load_dmub()` beside the existing PSP functions (leaving `radeon_psp_load_engines()` and the GFX9 `0xDEADBEEF` sequence unchanged). Requires `sK0Ok && sPspRingLive && sPspTmrSet`, validates `dmcub_firmware_header_v1_0`, stages `inst_const_bytes` (`121,352` bytes at offset `256`) into VRAM, and submits `GFX_CMD_ID_LOAD_IP_FW` (`GFX_FW_TYPE_DMUB = 51`, Linux `v6.12` `amdgpu_psp.c:2531-2532, 2663-2697`) on the live GPCOM ring.
+    - `radeon_hd.h` / `device.cpp` / `gfx9_k12.cpp` / `radeon_hd_private.h`: added additive ioctl `RADEON_R5_LOAD_DMUB` → `r5_gfx9_kernel_load_dmub()` (under `gLock`), allowed at most once per boot, only when GFX9 start landed `0xDEADBEEF` and the PSP ring is live, checking `green_sardine_dmcub.bin` SHA-256 before calling `r5_gfx9_psp_load_dmub()`.
+  - Accelerant (`dcn_display.cpp`): when `dcn_psp_dmub true` is set (off by default), arms fsynced crash marker `path-psp-dmub` before calling `ioctl(gInfo->device, RADEON_R5_LOAD_DMUB, ...)`, clears the marker, logs the result, and immediately runs `check_access()` (`DC_PINSTRAPS`). Only if `DC_PINSTRAPS` answers do read-only steps 1 and 2a run (pipes, HDMI HPD/DDC/EDID, and DP-1/DP-2 `"not implemented yet"` logging).
+  - `boot-next`: added `boot-next dcndmub` (2 boots: boot 1 `dcn_psp_dmub false` verifying unchanged GFX9 `0xDEADBEEF`; boot 2 `dcn_psp_dmub true`; saves `~/dcndmub/boot<n>.txt` and removes settings file after boot 2).
+  - Docs: updated `docs/DISPLAY-DCN.md` and added a note for the opt-in step in `docs/GRAPHICS.md` (fixed GFX9 contract text unchanged pending 5625U boot).
+- Tested:
+  - `boot-next dcndmub` host test (`BOOT_NEXT_YES=0`): `dcn_psp_dmub false` → `dcn_psp_dmub true` → settings file removed, `boot1.txt` and `boot2.txt` saved.
+  - `scripts/build-locked.sh` in WSL from `R5OS-hdmi-gemini`: `sha256 green_sardine_dmcub.bin` verified, `jam_exit=0`, `mesa_exit=0`, `ok egl vendor`.
+  - QEMU/KVM (`-cpu host -smp 2`, private copy of `r5-os.image`): booted cleanly to 1280×800 (`nonblack=1023992/1024000`; no AMD PSP/DCN in QEMU, skips cleanly).
+- Limits: not run on the 5625U yet; `boot-next dcndmub` awaits the Round 5 stick.
+
 ## 2026-11-28 - Display: round 4 Linux DMU trace (PSP DMUB gap), green_sardine_dmcub.bin check, and DP connector logging
 
 - Problem (round 3 Option B, Arch Linux 2026.11.01 live USB on the 5625U, `generated/hdmi-handover/round-3.md`):

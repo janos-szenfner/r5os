@@ -452,6 +452,85 @@ if [ "$1" = dcndiag3 ] || { [ -z "$1" ] && [ -f "$file" ] \
 	exit 0
 fi
 
+# Display round 5 opt-in PSP DMUB load test (docs/DISPLAY-DCN.md, round 5):
+# "boot-next dcndmub" starts it, and a radeon_hd settings file with a
+# dcn_dmub_boot line continues it. Two boots:
+#   boot 1: defaults (dcn_psp_dmub false; verifies unchanged GFX9 0xDEADBEEF)
+#   boot 2: dcn_psp_dmub true (arms crash marker path-psp-dmub, requests
+#           kernel RADEON_R5_LOAD_DMUB ioctl, re-reads DC_PINSTRAPS, then
+#           runs read-only step 1 pipes + HDMI HPD/DDC/EDID + DP connector log)
+# Then the settings file is removed. Saved in ~/dcndmub/boot<n>.txt.
+if [ "$1" = dcndmub ] || { [ -z "$1" ] && [ -f "$file" ] \
+		&& grep -q '^dcn_dmub_boot' "$file"; }; then
+	dm=$home/dcndmub
+	mkdir -p "$dm" "$(dirname "$file")"
+	if [ "$1" = dcndmub ]; then
+		cur=0
+		next=1
+	else
+		cur=$(sed -n 's/^dcn_dmub_boot[[:space:]]*\([12]\).*/\1/p' \
+			"$file" | head -n 1)
+		case $cur in
+		1) next=2 ;;
+		2) next=done ;;
+		*)
+			echo "FAIL dcndmub: unknown boot '$cur' in $file"
+			exit 1
+			;;
+		esac
+	fi
+	if [ "$cur" != 0 ]; then
+		grep -E 'radeon_hd: dcn|GFX9 scratch|PSP green_sardine_dmcub' \
+			"${R5_SYSLOG:-/var/log/syslog}" \
+			> "$dm/boot$cur.txt" 2>/dev/null
+		echo "boot-next: saved $(wc -l < "$dm/boot$cur.txt") lines in" \
+			"$dm/boot$cur.txt"
+	fi
+	rm -f "$file"
+	case $next in
+	1) want=false ;;
+	2) want=true ;;
+	done) want= ;;
+	esac
+	if [ -n "$want" ]; then
+		{
+			echo "dcn_psp_dmub $want"
+			echo "dcn_dmub_boot $next"
+		} > "$file"
+		if ! grep -q "^dcn_psp_dmub $want\$" "$file"; then
+			echo "FAIL dcndmub: $file does not say dcn_psp_dmub $want"
+			exit 1
+		fi
+	elif [ -f "$file" ]; then
+		echo "FAIL dcndmub: $file is still there"
+		exit 1
+	fi
+	echo "$next" > "$dm/next"
+	if [ -n "$want" ]; then
+		echo "boot-next: next boot is dcndmub boot $next (dcn_psp_dmub $want)"
+	else
+		echo "boot-next: dcndmub done, settings file removed"
+	fi
+	echo "boot-next: settings file $file"
+	if [ "${BOOT_NEXT_YES:-1}" = 0 ] || [ "$next" = done ]; then
+		echo PASS
+		exit 0
+	fi
+	printf 'boot-next: restart? [y] '
+	read ans
+	if [ "$ans" != y ]; then
+		echo "FAIL not restarted (the settings are written)"
+		exit 1
+	fi
+	echo PASS
+	sync
+	if ! shutdown -r; then
+		echo "FAIL shutdown -r did not start"
+		exit 1
+	fi
+	exit 0
+fi
+
 # HDMI display stick (docs/DISPLAY-DCN.md, PR 4712): "boot-next hdmi"
 # starts it, and a radeon_hd settings file with a dcn_hdmi_boot line
 # continues it. Before each step the dcn lines of the boot that ran are saved

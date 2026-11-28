@@ -88,6 +88,12 @@ struct radeon_info {
 
 extern status_t radeon_hd_init(radeon_info& info);
 extern void radeon_hd_uninit(radeon_info& info);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+extern status_t r5_gfx9_kernel_load_dmub(radeon_info& info, uint32* _version,
+	uint32* _pspStatus, uint32* _fenceSeen, uint32* _alreadyRun);
+// SPDX-SnippetEnd
 
 
 #endif  /* RADEON_RD_PRIVATE_H */

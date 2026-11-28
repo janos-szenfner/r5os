@@ -72,6 +72,11 @@ bool r5_gfx9_psp_ring_stop(uint32* _seen);
 bool r5_gfx9_rlc_halt();
 bool r5_gfx9_psp_tmr_destroy(uint32* _status);
 void r5_gfx9_psp_forget();
+/* Opt-in PSP DMUB firmware load (GFX_FW_TYPE_DMUB = 51, Linux v6.12
+ * amdgpu_psp.c psp_execute_ip_fw_load). Runs only on explicit request after
+ * the unchanged GFX9 start landed 0xDEADBEEF and while the GPCOM ring is live. */
+status_t r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes,
+	uint32* _version, uint32* _pspStatus, uint32* _fenceSeen);
 bool r5_gfx9_user_room(uint32 dwords);
 /* Dwords this user job will append, including the 256-dword pad. */
 uint32 r5_gfx9_user_commit_dwords(uint32 count);
