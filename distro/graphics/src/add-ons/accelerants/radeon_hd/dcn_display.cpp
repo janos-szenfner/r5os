@@ -434,26 +434,28 @@ dcn_probe_locked()
 		ops->probe_path(path);
 		dcn_marker_clear();
 	}
-	// Opt-in PSP DMUB load (docs/DISPLAY-DCN.md, round 5): off by default.
+	// Opt-in PSP DMUB load (docs/DISPLAY-DCN.md, rounds 5-6): off by default.
 	// Armed behind the fsynced crash marker path-psp-dmub before asking the
 	// kernel ioctl RADEON_R5_LOAD_DMUB to send GFX_FW_TYPE_DMUB (51) on the
 	// already-live PSP GPCOM ring, so a hang never loops in the kernel.
 	if (dcn_setting("dcn_psp_dmub", false)) {
+		bool strip = dcn_setting("dcn_psp_dmub_strip", false);
 		DCNLOG("dcn_psp_dmub: arming marker path-psp-dmub, requesting kernel"
-			" PSP DMUB load\n");
+			" PSP DMUB load (strip=%d)\n", strip ? 1 : 0);
 		if (!dcn_marker_arm("path-psp-dmub"))
 			return;
 		radeon_r5_load_dmub req;
 		memset(&req, 0, sizeof(req));
 		req.magic = RADEON_PRIVATE_DATA_MAGIC;
+		req.flags = strip ? 1u : 0u;
 		int rc = ioctl(gInfo->device, RADEON_R5_LOAD_DMUB, &req, sizeof(req));
 		int err = rc == 0 ? B_OK : errno;
 		dcn_marker_clear();
 		DCNLOG("dcn_psp_dmub: ioctl rc=%d (%s) ver=0x%08" B_PRIx32
 			" psp_status=0x%" B_PRIx32 " fence=0x%" B_PRIx32
-			" already=%" B_PRIu32 "\n",
+			" already=%" B_PRIu32 " flags=0x%" B_PRIx32 "\n",
 			rc, strerror(err), req.version, req.psp_status, req.fence_seen,
-			req.already_run);
+			req.already_run, req.flags);
 	}
 	// Check register access BEFORE log_pipes(): each non-answering DCN read
 	// takes ~139 ms on the 5625U, so running log_pipes() first added ~9.5 s
@@ -470,6 +472,8 @@ dcn_probe_locked()
 		return;
 	}
 	DCNLOG("registers answer: %s\n", why);
+	if (ops->dmub_hw_init != NULL)
+		ops->dmub_hw_init();
 	ops->log_pipes();
 	dcn_marker_clear();
 

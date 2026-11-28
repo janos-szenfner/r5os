@@ -56,7 +56,10 @@ struct dcn_ops {
 	// Diagnosis: one other way into the registers, by name; only when
 	// `dcn_probe_path` names it (dcn21_paths.cpp).
 	status_t	(*probe_path)(const char* name);
-	// Step 2: light the connector on a free pipe (opt-in).
+	// Post-check_access DMUB state log + opt-in dmub_srv_hw_init
+	// (dcn_dmub_hw_init true).
+	void		(*dmub_hw_init)();
+	// Step 2 / Step 3: light the connector on a free pipe (opt-in).
 	status_t	(*head_start)(const dcn_connector_state* state,
 					const edid1_info* edid);
 };

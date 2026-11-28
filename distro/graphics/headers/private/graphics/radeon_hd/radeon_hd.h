@@ -369,7 +369,8 @@ struct radeon_r5_load_dmub {
 	uint32	version;			// out: DMCUB ucode_version (e.g. 0x0101002B)
 	uint32	psp_status;			// out: PSP command status (0 = OK)
 	uint32	fence_seen;			// out: PSP fence readback
-	uint32	already_run;		// out: 1 if already attempted this boot
+	uint32	already_run;		// out: 1 if already attempted/loaded this boot
+	uint32	flags;				// in: bit 0 = strip 256B PSP header+footer
 };
 // SPDX-SnippetEnd
 

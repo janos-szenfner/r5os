@@ -531,6 +531,116 @@ if [ "$1" = dcndmub ] || { [ -z "$1" ] && [ -f "$file" ] \
 	exit 0
 fi
 
+# Display round 6 stick plan (docs/DISPLAY-DCN.md, round 6):
+# Boot 0 runs with defaults (no settings file), testing variant (b)
+# (dcn_psp_dmub_first true) + 0xDEADBEEF + DC_PINSTRAPS + step 1/2a.
+# "boot-next dcndmub6" then runs up to 4 opt-in boots, one variant per boot:
+#   boot 1: variant (a) - dcn_psp_dmub_first false + dcn_psp_dmub true (HDP flush + MP0 diag)
+#   boot 2: variant (c) - dcn_psp_dmub_first false + dcn_psp_dmub true + dcn_psp_dmub_strip true
+#   boot 3: step 2 DVI DPG picture (dcn_hdmi_modeset true)
+#   boot 4: real HDMI AVI + step 3 VRAM plane (dcn_hdmi_modeset + dcn_hdmi_signal + dcn_hdmi_plane)
+# Then the settings file is removed. Saved in ~/dcndmub6/boot<n>.txt.
+if [ "$1" = dcndmub6 ] || { [ -z "$1" ] && [ -f "$file" ] \
+		&& grep -q '^dcn_dmub6_boot' "$file"; }; then
+	d6=$home/dcndmub6
+	mkdir -p "$d6" "$(dirname "$file")"
+	if [ "$1" = dcndmub6 ]; then
+		cur=0
+		next=1
+	else
+		cur=$(sed -n 's/^dcn_dmub6_boot[[:space:]]*\([1234]\).*/\1/p' \
+			"$file" | head -n 1)
+		case $cur in
+		1) next=2 ;;
+		2) next=3 ;;
+		3) next=4 ;;
+		4) next=done ;;
+		*)
+			echo "FAIL dcndmub6: unknown boot '$cur' in $file"
+			exit 1
+			;;
+		esac
+	fi
+	if [ "$cur" != 0 ]; then
+		grep -E 'radeon_hd: dcn|GFX9 scratch|PSP first-pass|PSP green_sardine_dmcub|PSP DMUB' \
+			"${R5_SYSLOG:-/var/log/syslog}" \
+			> "$d6/boot$cur.txt" 2>/dev/null
+		echo "boot-next: saved $(wc -l < "$d6/boot$cur.txt") lines in" \
+			"$d6/boot$cur.txt"
+	fi
+	rm -f "$file"
+	label=
+	case $next in
+	1)
+		label="variant-a (post-GFX9 ioctl + HDP flush)"
+		{
+			echo "dcn_psp_dmub_first false"
+			echo "dcn_psp_dmub true"
+			echo "dcn_dmub6_boot 1"
+		} > "$file"
+		;;
+	2)
+		label="variant-c (post-GFX9 ioctl stripped header/footer)"
+		{
+			echo "dcn_psp_dmub_first false"
+			echo "dcn_psp_dmub true"
+			echo "dcn_psp_dmub_strip true"
+			echo "dcn_dmub6_boot 2"
+		} > "$file"
+		;;
+	3)
+		label="step-2 (DVI DPG modeset)"
+		{
+			echo "dcn_psp_dmub_first true"
+			echo "dcn_hdmi_modeset true"
+			echo "dcn_dmub_allow_vbios true"
+			echo "dcn_dmub6_boot 3"
+		} > "$file"
+		;;
+	4)
+		label="step-2+3 (real HDMI AVI + VRAM plane)"
+		{
+			echo "dcn_psp_dmub_first true"
+			echo "dcn_hdmi_modeset true"
+			echo "dcn_hdmi_signal true"
+			echo "dcn_hdmi_plane true"
+			echo "dcn_dmub_allow_vbios true"
+			echo "dcn_dmub6_boot 4"
+		} > "$file"
+		;;
+	done)
+		if [ -f "$file" ]; then
+			echo "FAIL dcndmub6: $file is still there"
+			exit 1
+		fi
+		;;
+	esac
+	echo "$next" > "$d6/next"
+	if [ -n "$label" ]; then
+		echo "boot-next: next boot is dcndmub6 boot $next ($label)"
+	else
+		echo "boot-next: dcndmub6 done, settings file removed"
+	fi
+	echo "boot-next: settings file $file"
+	if [ "${BOOT_NEXT_YES:-1}" = 0 ] || [ "$next" = done ]; then
+		echo PASS
+		exit 0
+	fi
+	printf 'boot-next: restart? [y] '
+	read ans
+	if [ "$ans" != y ]; then
+		echo "FAIL not restarted (the settings are written)"
+		exit 1
+	fi
+	echo PASS
+	sync
+	if ! shutdown -r; then
+		echo "FAIL shutdown -r did not start"
+		exit 1
+	fi
+	exit 0
+fi
+
 # HDMI display stick (docs/DISPLAY-DCN.md, PR 4712): "boot-next hdmi"
 # starts it, and a radeon_hd settings file with a dcn_hdmi_boot line
 # continues it. Before each step the dcn lines of the boot that ran are saved

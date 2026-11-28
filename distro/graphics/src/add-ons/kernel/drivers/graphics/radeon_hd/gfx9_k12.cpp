@@ -2558,6 +2558,10 @@ r5_gfx9_kernel_start(radeon_info& info)
 	info.shared_info->gfx9_text_used = 0;
 	bool workload = false;
 	bool compute = false;
+	/* Variant (b) (docs/DISPLAY-DCN.md, round 6): on by default on this
+	 * branch; setting dcn_psp_dmub_first false restores the exact original
+	 * GFX9 PSP sequence. */
+	bool dmubFirst = true;
 	void* settings = load_driver_settings("radeon_hd");
 	/* M10: on a release-supported GPU these are on unless the settings
 	 * say false; elsewhere they stay opt-in (r5_gpu_checks.h). The
@@ -2583,6 +2587,8 @@ r5_gfx9_kernel_start(radeon_info& info)
 			false, true);
 		r5_gfx9_set_ce_meta(get_driver_boolean_parameter(settings,
 			"gfx9_ce_meta", false, true) ? 1 : 0);
+		dmubFirst = get_driver_boolean_parameter(settings,
+			"dcn_psp_dmub_first", true, true);
 		unload_driver_settings(settings);
 	}
 	if (sVmidPerFile && r5_vmid_file_ok(1, sVmids ? 1 : 0) == 0) {
@@ -2630,6 +2636,26 @@ r5_gfx9_kernel_start(radeon_info& info)
 	r5_gfx9_set_hub_aperture(sHubLinux ? 1 : 0);
 	r5_gfx9_set_aperture_plus(info.aperturePlus);
 	r5_gfx9_set_hub_program(r5_gfx9_hub_program);
+	/* Verify <stem>_dmcub.bin sha256 before enabling first-pass PSP load. */
+	bool dmubFirstReady = false;
+	if (dmubFirst) {
+		const char* stem = r5_gfx9_fw_stem_for((uint16)pci);
+		if (stem != NULL) {
+			char dmubName[48];
+			snprintf(dmubName, sizeof(dmubName), "%s_dmcub.bin", stem);
+			const char* expected = r5_gfx9_firmware_sha256(dmubName);
+			size_t dmubBytes = 0;
+			uint8* dmubBlob = expected != NULL
+				? kfirmware(NULL, dmubName, &dmubBytes) : NULL;
+			dmubFirstReady = dmubBlob != NULL && expected != NULL
+				&& r5_sha256_matches(dmubBlob, dmubBytes, expected);
+			free(dmubBlob);
+			if (!dmubFirstReady)
+				knote("PSP first-pass %s skipped (missing or sha256 mismatch)",
+					dmubName);
+		}
+	}
+	r5_gfx9_set_dmub_first(dmubFirstReady);
 	uint64 vramBytes = (uint64)info.shared_info->frame_buffer_size * 1024;
 	memset(&sResults, 0, sizeof(sResults));
 	info.shared_info->gfx9_owner = R5_GFX9_OWNER_KERNEL;
@@ -2813,7 +2839,7 @@ r5_gfx9_fault_status(uint32* status)
  * only after the unchanged GFX9 start landed 0xDEADBEEF and the PSP GPCOM
  * ring is live, and at most once per boot. Caller holds gLock. */
 status_t
-r5_gfx9_kernel_load_dmub(radeon_info& info, uint32* _version,
+r5_gfx9_kernel_load_dmub(radeon_info& info, uint32 flags, uint32* _version,
 	uint32* _pspStatus, uint32* _fenceSeen, uint32* _alreadyRun)
 {
 	static bool sDmubAttempted = false;
@@ -2830,6 +2856,12 @@ r5_gfx9_kernel_load_dmub(radeon_info& info, uint32* _version,
 		*_fenceSeen = 0;
 	if (_alreadyRun != NULL)
 		*_alreadyRun = 0;
+
+	if (r5_gfx9_psp_dmub_loaded(_version, _pspStatus, _fenceSeen)) {
+		if (_alreadyRun != NULL)
+			*_alreadyRun = 1;
+		return B_OK;
+	}
 
 	if (sDmubAttempted) {
 		if (_version != NULL)
@@ -2877,7 +2909,7 @@ r5_gfx9_kernel_load_dmub(radeon_info& info, uint32* _version,
 	}
 
 	sDmubAttempted = true;
-	sDmubResult = r5_gfx9_psp_load_dmub(blob, bytes, &sDmubVersion,
+	sDmubResult = r5_gfx9_psp_load_dmub(blob, bytes, flags, &sDmubVersion,
 		&sDmubPspStatus, &sDmubFenceSeen);
 	free(blob);
 

@@ -225,8 +225,9 @@ device_ioctl(void* data, uint32 op, void* buffer, size_t bufferLength)
 			if (req.magic != RADEON_PRIVATE_DATA_MAGIC)
 				return B_BAD_VALUE;
 			mutex_lock(&gLock);
-			status_t status = r5_gfx9_kernel_load_dmub(*info, &req.version,
-				&req.psp_status, &req.fence_seen, &req.already_run);
+			status_t status = r5_gfx9_kernel_load_dmub(*info, req.flags,
+				&req.version, &req.psp_status, &req.fence_seen,
+				&req.already_run);
 			mutex_unlock(&gLock);
 			if (user_memcpy(buffer, &req, sizeof(req)) < B_OK)
 				return B_BAD_ADDRESS;

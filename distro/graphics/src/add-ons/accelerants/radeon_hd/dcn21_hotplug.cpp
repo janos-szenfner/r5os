@@ -403,6 +403,7 @@ dcn21_check_access(char* why, size_t whySize)
 
 
 status_t dcn21_probe_path(const char* name);
+void dcn21_dmub_hw_init();
 status_t dcn21_head_start(const dcn_connector_state* state,
 	const edid1_info* edid);
 
@@ -413,5 +414,6 @@ const dcn_ops gDcn21Ops = {
 	dcn21_log_pipes,
 	dcn21_check_access,
 	dcn21_probe_path,
+	dcn21_dmub_hw_init,
 	dcn21_head_start,
 };

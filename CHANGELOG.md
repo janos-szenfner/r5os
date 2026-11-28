@@ -8,6 +8,27 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-28 - Display: round 6 PSP DMUB first-pass (variant b, pending contract) + HDP-flushed ioctl (variants a/c) + DMUB hw_init + HDMI AVI/scrambling + Step 3 VRAM plane
+
+- Problem (round 5 stick, `b1d2991cf4`, `generated/hdmi-logs/round-5-boots-0-2.syslog`):
+  - GFX9 start passed (`0xdeadbeef`, PSP fences `0x1..0xa`).
+  - Post-GFX9 `RADEON_R5_LOAD_DMUB` at 8.37 s (`gpu 0xf401096000`, `bytes 121352`, `type 51`) received no fence and `status 0x0`, then timed out (`B_TIMED_OUT`). `DC_PINSTRAPS` stayed `0xffffffff`.
+- Pending PSP contract change (per `AGENTS.md`, pending 5625U boot):
+  - **Variant (b) (`dcn_psp_dmub_first`, default `true` on branch `claude/hdmi-display-18ecf2`):** loads `green_sardine_dmcub.bin` (`GFX_FW_TYPE_DMUB = 51`) in one clearly marked removable block (`R5-DMUB-FIRST-PASS`) at the end of `radeon_psp_load_engines()`, right after `RLC_G` in the same first pass (matching Linux `v6.12` `amdgpu_psp.c:2821-2865`), before RLC/CP/GART start, after SHA-256 verification in `gfx9_k12.cpp`. Setting `dcn_psp_dmub_first false` skips the block and executes the exact original GFX9 PSP sequence. Failure does not abort the GFX9 ring start (`0xDEADBEEF` still runs).
+- Change:
+  - `gfx9_start.cpp` / `gfx9_start.h` / `gfx9_k12.cpp` / `radeon_hd.h` / `device.cpp`: added Variant (b) first-pass DMUB load, upgraded Variant (a) post-GFX9 `r5_gfx9_psp_load_dmub()` with NBIF0 HDP coherency flush (`mmHDP_MEM_COHERENCY_FLUSH_CNTL`), 2 s timeout, and full pre/post MP0 diagnostics (`C2PMSG_64/66/67/35/81`), and added Variant (c) (`dcn_psp_dmub_strip true`, `flags` bit 0) to test stripped header/footer payload.
+  - `dcn21_regs.h` / `dcn_display.h` / `dcn_display.cpp` / `dcn21_hotplug.cpp` / `dcn21_head.cpp`:
+    - Added `dcn21_dmub_hw_init()` called right after `check_access()` passes (always logs read-only DMCUB state; optional enable behind `dcn_dmub_hw_init true` and crash marker `dmub-hw-init`).
+    - Added real HDMI signalling (`dcn_hdmi_signal true`), CEA-861 AVI InfoFrame v2 (`dcn_hdmi_avi`, full/limited RGB via `dcn_hdmi_limited_range`), and HDMI 2.0 scrambling (`dcn_hdmi_scrambling`, >340 MHz up to 600 MHz); default `dcn_hdmi_modeset true` alone keeps DVI + DPG.
+    - Added Step 3 real linear `XRGB8888` VRAM scanout (`dcn_hdmi_plane true`): allocates visible VRAM, paints R5 test frame, sets DISPCLK/DPPCLK/DCFCLK and DisplayCount(2) via VBIOS SMU mailbox (`C2PMSG_67/83/91`), programs HUBP/DPP/MPC with verified DCN 2.1 strides (`0xdc`, `0x16b`, `0x1b`, `4`), and disables OPP DPG.
+  - `boot-next`: added `boot-next dcndmub6` (4 opt-in boots after Boot 0 defaults: Variant a → Variant c → Step 2 DVI DPG → Step 2+3 real HDMI AVI + VRAM plane).
+  - Updated `docs/GRAPHICS.md` (pending PSP contract note) and `docs/DISPLAY-DCN.md`.
+- Tested:
+  - `boot-next dcndmub6` host test (`BOOT_NEXT_YES=0`): `variant-a` → `variant-c` → `step-2` → `step-2+3` → settings file removed, `boot1.txt`..`boot4.txt` saved (`BOOT_NEXT_DCNDMUB6_OK`).
+  - `scripts/build-locked.sh` in WSL from `R5OS-hdmi-gemini`: `jam_exit=0`, `mesa_packages_ok`, `ok package paths`, `ok egl vendor`, `mesa_exit=0`.
+  - QEMU/KVM (`-cpu host -smp 2`, private copy of `r5-os.image`): booted cleanly to 1280×800 (`nonblack=1023992/1024000`; no AMD PSP/DCN in QEMU, skips cleanly).
+- Limits: not run on the 5625U yet; PSP contract change stays pending until a 5625U boot lands `0xDEADBEEF` and `DC_PINSTRAPS 0x00008000`.
+
 ## 2026-11-28 - Display: round 5 opt-in PSP DMUB load via crash-marked ioctl (dcn_psp_dmub) and green_sardine_dmcub.bin
 
 - Problem (round 4 trace, `2133b89c8a`):

@@ -667,6 +667,11 @@ static uint64 sPspFenceGpu = 0;
 static uint32 sPspFenceLast = 0;
 static bool sPspRingLive = false;
 static bool sPspTmrSet = false;
+static bool sLoadDmubFirst = false;
+static bool sDmubFirstLoaded = false;
+static uint32 sDmubFirstVersion = 0;
+static uint32 sDmubFirstStatus = 0;
+static uint32 sDmubFirstFence = 0;
 
 
 static uint32
@@ -1174,6 +1179,103 @@ radeon_psp_load_engines(uint32 location, uint32 fbOffset)
 	}
 	sRlcRestoreLists = listsStaged;
 	sGfx9MecLoaded = mecBodyOk && mecJtOk;
+
+	/* R5-DMUB-FIRST-PASS: begin
+	 * Variant (b) (docs/DISPLAY-DCN.md, round 6): load <stem>_dmcub.bin
+	 * (GFX_FW_TYPE_DMUB = 51) in the same psp_load_non_psp_fw pass as the
+	 * GFX list, right after RLC_G and before RLC/CP/GART start, matching
+	 * Linux v6.12 enum AMDGPU_UCODE_ID order (amdgpu_psp.c:2821-2865).
+	 * On by default on this branch; setting dcn_psp_dmub_first false skips
+	 * this entire block and runs the exact original GFX9 PSP sequence.
+	 * A failure here is logged and does not abort the GFX9 ring start. */
+	sDmubFirstLoaded = false;
+	sDmubFirstVersion = 0;
+	sDmubFirstStatus = 0;
+	sDmubFirstFence = 0;
+	if (sLoadDmubFirst) {
+		char dmubName[40];
+		snprintf(dmubName, sizeof(dmubName), "%s_dmcub.bin", stem);
+		size_t dmubBytes = 0;
+		uint8* dmubBlob = radeon_read_named_firmware(dmubName, &dmubBytes);
+		if (dmubBlob == NULL) {
+			ERROR("%s: R5 radeon_hd: PSP first-pass %s missing\n",
+				__func__, dmubName);
+		} else if (dmubBytes >= 40) {
+			uint32 sz = radeon_le32(dmubBlob + 0);
+			uint32 hdrSz = radeon_le32(dmubBlob + 4);
+			uint16 hdrMaj = radeon_le16(dmubBlob + 8);
+			uint16 hdrMin = radeon_le16(dmubBlob + 10);
+			uint32 ver = radeon_le32(dmubBlob + 16);
+			uint32 off = radeon_le32(dmubBlob + 24);
+			uint32 inst = radeon_le32(dmubBlob + 32);
+			sDmubFirstVersion = ver;
+			if (sz == dmubBytes && hdrSz >= 40 && hdrSz <= dmubBytes
+				&& hdrMaj == 1 && hdrMin == 0
+				&& off >= 40 && off <= dmubBytes
+				&& inst >= 4 && (inst % 4) == 0 && inst <= dmubBytes - off) {
+				radeon_psp_item dmubItem;
+				memset(&dmubItem, 0, sizeof(dmubItem));
+				dmubItem.name = dmubName;
+				dmubItem.type = 51; /* GFX_FW_TYPE_DMUB */
+				status_t staged = radeon_psp_stage(dmubBlob + off, inst,
+					&dmubItem);
+				if (staged == B_OK) {
+					uint64 dmubGpu = radeon_gfx9_mc_addr(location,
+						dmubItem.offset);
+					memset(cmdAddress, 0, kPspCmdBytes);
+					radeon_psp_store32(cmdAddress + 0, kPspCmdBytes);
+					radeon_psp_store32(cmdAddress + 4, 1);
+					radeon_psp_store32(cmdAddress + 8, 6);
+					radeon_psp_store32(cmdAddress + 28, (uint32)dmubGpu);
+					radeon_psp_store32(cmdAddress + 32,
+						(uint32)(dmubGpu >> 32));
+					radeon_psp_store32(cmdAddress + 36, dmubItem.bytes);
+					radeon_psp_store32(cmdAddress + 40, dmubItem.type);
+					uint32 st = 0;
+					uint32 fn = 0;
+					status_t sent = radeon_psp_submit(ringAddress, cmdAddress,
+						fenceAddress, writePtr, cmdGpu, fenceGpu, fenceValue,
+						&st, &fn);
+					sDmubFirstStatus = st;
+					sDmubFirstFence = fn;
+					ERROR("%s: R5 radeon_hd: PSP first-pass %s ver 0x%08"
+						B_PRIx32 " type 51 bytes %" B_PRIu32 " gpu 0x%"
+						B_PRIx64 " status 0x%" B_PRIx32 " fence 0x%" B_PRIx32
+						" sent %" B_PRId32 "\n", __func__, dmubName, ver,
+						dmubItem.bytes, dmubGpu, st, fn, sent);
+					if (sent != B_OK) {
+						ERROR("%s: R5 radeon_hd: PSP first-pass timeout"
+							" c2p64 0x%" B_PRIx32 " rptr66 0x%" B_PRIx32
+							" wptr67 0x%" B_PRIx32 " c2p35 0x%" B_PRIx32
+							" sol81 0x%" B_PRIx32 "\n", __func__,
+							Read32(OUT, radeon_psp_byte(0x80)),
+							Read32(OUT, radeon_psp_byte(0x82)),
+							Read32(OUT, radeon_psp_byte(0x83)),
+							Read32(OUT, radeon_psp_byte(0x63)),
+							Read32(OUT, radeon_psp_byte(0x91)));
+					} else {
+						fenceValue++;
+						if (st == 0)
+							sDmubFirstLoaded = true;
+					}
+				} else {
+					ERROR("%s: R5 radeon_hd: PSP first-pass %s stage failed"
+						" %" B_PRId32 "\n", __func__, dmubName, staged);
+				}
+			} else {
+				ERROR("%s: R5 radeon_hd: PSP first-pass %s header rejected\n",
+					__func__, dmubName);
+			}
+		}
+		if (dmubBlob != NULL) {
+			if (sHost->free_firmware != NULL)
+				sHost->free_firmware(sHost->cookie, dmubBlob);
+			else
+				free(dmubBlob);
+		}
+	}
+	/* R5-DMUB-FIRST-PASS: end */
+
 	return B_OK;
 }
 
@@ -4598,17 +4700,39 @@ r5_gfx9_psp_forget()
 }
 
 
-/* Opt-in PSP DMUB firmware load (docs/DISPLAY-DCN.md, round 5).
+void
+r5_gfx9_set_dmub_first(bool enable)
+{
+	sLoadDmubFirst = enable;
+}
+
+
+bool
+r5_gfx9_psp_dmub_loaded(uint32* _version, uint32* _pspStatus,
+	uint32* _fenceSeen)
+{
+	if (_version != NULL)
+		*_version = sDmubFirstVersion;
+	if (_pspStatus != NULL)
+		*_pspStatus = sDmubFirstStatus;
+	if (_fenceSeen != NULL)
+		*_fenceSeen = sDmubFirstFence;
+	return sDmubFirstLoaded;
+}
+
+
+/* Opt-in PSP DMUB firmware load (docs/DISPLAY-DCN.md, rounds 5-6).
  * Linux v6.12: dm_dmub_sw_init() (amdgpu_dm.c:2409-2422) parses
  * struct dmcub_firmware_header_v1_0 (ucode_array_offset_bytes = 256,
  * inst_const_bytes = 121352 including 256-byte PSP header and 256-byte PSP
  * footer) and registers AMDGPU_UCODE_ID_DMCUB. psp_load_non_psp_fw() ->
  * psp_execute_ip_fw_load() (amdgpu_psp.c:2531-2532, 2663-2697) submits
  * GFX_CMD_ID_LOAD_IP_FW (cmd 6) with GFX_FW_TYPE_DMUB (51, psp_gfx_if.h)
- * from VRAM. Runs only on explicit request after the unchanged GFX9 start
- * landed scratch 0xDEADBEEF and while the GPCOM ring and TMR are live. */
+ * from VRAM, flushing HDP (nbio_7_0 mmHDP_MEM_COHERENCY_FLUSH_CNTL =
+ * NBIF0 seg 2 0x0d20 + 0x00f7) before updating C2PMSG_67 wptr.
+ * flags bit 0 = strip 256-byte PSP header + 256-byte footer (variant c). */
 status_t
-r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes,
+r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes, uint32 flags,
 	uint32* _version, uint32* _pspStatus, uint32* _fenceSeen)
 {
 	if (_version != NULL)
@@ -4647,11 +4771,20 @@ r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes,
 	if (_version != NULL)
 		*_version = version;
 
+	uint32 payloadOff = ucodeOffset;
+	uint32 payloadBytes = instConstBytes;
+	if ((flags & 1u) != 0) {
+		if (instConstBytes <= 512)
+			return B_BAD_DATA;
+		payloadOff += 256;
+		payloadBytes -= 512;
+	}
+
 	radeon_psp_item item;
 	memset(&item, 0, sizeof(item));
 	item.name = "dmcub";
 	item.type = 51; /* GFX_FW_TYPE_DMUB, psp_gfx_if.h */
-	status_t staged = radeon_psp_stage(blob + ucodeOffset, instConstBytes,
+	status_t staged = radeon_psp_stage(blob + payloadOff, payloadBytes,
 		&item);
 	if (staged != B_OK) {
 		ERROR("%s: R5 radeon_hd: PSP DMUB VRAM stage failed (%" B_PRId32 ")\n",
@@ -4664,6 +4797,29 @@ r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes,
 		radeon_gfx9_byte(kGfx9Seg0, mmMC_VM_FB_LOCATION_BASE));
 	uint64 fwGpu = radeon_gfx9_mc_addr(location, item.offset);
 
+	const uint32 c2p64 = radeon_psp_byte(0x80);
+	const uint32 rptr66 = radeon_psp_byte(0x82);
+	const uint32 writePtr = radeon_psp_byte(0x83);
+	const uint32 c2p35 = radeon_psp_byte(0x63);
+	const uint32 sol81 = radeon_psp_byte(0x91);
+	const uint32 hdpFlush = (0x0d20u + 0x00f7u) * 4u;
+
+	uint32 pre64 = Read32(OUT, c2p64);
+	uint32 preRptr = Read32(OUT, rptr66);
+	uint32 preWptr = Read32(OUT, writePtr);
+	uint32 pre35 = Read32(OUT, c2p35);
+	uint32 preSol = Read32(OUT, sol81);
+	ERROR("%s: R5 radeon_hd: PSP DMUB pre c2p64 0x%" B_PRIx32
+		" rptr66 0x%" B_PRIx32 " wptr67 0x%" B_PRIx32 " c2p35 0x%" B_PRIx32
+		" sol81 0x%" B_PRIx32 " flags 0x%" B_PRIx32 "\n",
+		__func__, pre64, preRptr, preWptr, pre35, preSol, flags);
+
+	if (preWptr >= (kPspRingBytes / 4) || (preWptr % 16) != 0) {
+		ERROR("%s: R5 radeon_hd: PSP DMUB invalid wptr 0x%" B_PRIx32 "\n",
+			__func__, preWptr);
+		return B_ERROR;
+	}
+
 	memset(sPspCmdAddress, 0, kPspCmdBytes);
 	radeon_psp_store32(sPspCmdAddress + 0, kPspCmdBytes);
 	radeon_psp_store32(sPspCmdAddress + 4, 1);
@@ -4673,11 +4829,41 @@ r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes,
 	radeon_psp_store32(sPspCmdAddress + 36, item.bytes);
 	radeon_psp_store32(sPspCmdAddress + 40, item.type);
 
-	uint32 status = 0;
+	uint32 fenceValue = sPspFenceLast + 1;
+	uint8* frame = sPspRingAddress + (preWptr * 4);
+	memset(frame, 0, 64);
+	radeon_psp_store32(frame + 0, (uint32)sPspCmdGpu);
+	radeon_psp_store32(frame + 4, (uint32)(sPspCmdGpu >> 32));
+	radeon_psp_store32(frame + 12, (uint32)sPspFenceGpu);
+	radeon_psp_store32(frame + 16, (uint32)(sPspFenceGpu >> 32));
+	radeon_psp_store32(frame + 20, fenceValue);
+	volatile uint32* fence = (volatile uint32*)sPspFenceAddress;
+	*fence = 0;
+	radeon_visible_barrier();
+	/* Flush HDP before updating wptr (amdgpu_psp.c:3235). */
+	if (radeon_mmio_fits(hdpFlush)) {
+		Write32(OUT, hdpFlush, 0);
+		(void)Read32(OUT, hdpFlush);
+	}
+
+	uint32 next = preWptr + 16;
+	if (next >= (kPspRingBytes / 4))
+		next = 0;
+	Write32(OUT, writePtr, next);
+	sPspFenceLast = fenceValue;
+
 	uint32 fenceSeen = 0;
-	status_t sent = radeon_psp_submit(sPspRingAddress, sPspCmdAddress,
-		sPspFenceAddress, radeon_psp_byte(0x83), sPspCmdGpu, sPspFenceGpu,
-		sPspFenceLast + 1, &status, &fenceSeen);
+	bool landed = false;
+	for (int wait = 0; wait < 2000; wait++) {
+		fenceSeen = *fence;
+		if (fenceSeen == fenceValue) {
+			landed = true;
+			break;
+		}
+		snooze(1000);
+	}
+	uint32 status = radeon_le32(sPspCmdAddress + 864);
+	status_t sent = landed ? B_OK : B_TIMED_OUT;
 	if (_pspStatus != NULL)
 		*_pspStatus = status;
 	if (_fenceSeen != NULL)
@@ -4688,6 +4874,13 @@ r5_gfx9_psp_load_dmub(const uint8* blob, size_t blobBytes,
 		" status 0x%" B_PRIx32 " fence 0x%" B_PRIx32 " sent %" B_PRId32 "\n",
 		__func__, version, item.type, item.bytes, fwGpu, status, fenceSeen,
 		sent);
+	if (!landed || status != 0) {
+		ERROR("%s: R5 radeon_hd: PSP DMUB post c2p64 0x%" B_PRIx32
+			" rptr66 0x%" B_PRIx32 " wptr67 0x%" B_PRIx32
+			" c2p35 0x%" B_PRIx32 " sol81 0x%" B_PRIx32 "\n",
+			__func__, Read32(OUT, c2p64), Read32(OUT, rptr66),
+			Read32(OUT, writePtr), Read32(OUT, c2p35), Read32(OUT, sol81));
+	}
 	if (sent != B_OK)
 		return sent;
 	return status == 0 ? B_OK : B_ERROR;
