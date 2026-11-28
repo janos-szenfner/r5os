@@ -54,10 +54,21 @@
  *   PPSMC_MSG_DisableGfxOff (0x8) on the already-proven driver SMU mailbox
  *   (MP1 C2PMSG_66/82/90, smu_v12_0.c:158-180), polls SMUIO_GFX_MISC_CNTL
  *   for PWR_GFXOFF_STATUS == 2 (up to 500 ms), then re-reads DC_PINSTRAPS.
+ * - "discovery_all": read-only dump of every IP entry in the IP discovery
+ *   table (HWID, version, and base addresses), to compare all Barcelo 15e7
+ *   IPs against renoir_ip_offset.h, not only DMU.
+ * - "smn_probe": read-only SMN reads through PCIE_INDEX2/PCIE_DATA2 using
+ *   verified Linux v6.12 SMN addresses (MP1_Public | smnMP1_FIRMWARE_FLAGS
+ *   = 0x03b10024, smu_v12_0.c:63; smnNBIF_MGCG_CTRL_LCLK = 0x1013a05c,
+ *   nbio_v7_0.c:34) plus direct BAR5 NBIF0 RCC_DOORBELL_APER_EN and
+ *   REMAP_HDP_MEM_FLUSH_CNTL.
+ * - "dmu_seg3": read-only read of one DMU segment-3 register,
+ *   mmDCHVM_CTRL0 ((0x9000 + 0x016b) * 4 = 0x245ac, dcn_2_1_0_offset.h).
  * Only the bus interface's index registers are written in discovery/mm_index/
- * pcie_index2; each is put back. smu_status, clk_status, dccg_seg1 and
- * bus_probe perform zero writes. vbios_smu_wake and smu_disable_gfxoff write
- * only to the SMU mailboxes outside DMU.
+ * pcie_index2/discovery_all/smn_probe; each is put back. smu_status,
+ * clk_status, dccg_seg1, bus_probe and dmu_seg3 perform zero writes.
+ * vbios_smu_wake and smu_disable_gfxoff write only to the SMU mailboxes
+ * outside DMU.
  */
 
 
@@ -492,6 +503,161 @@ path_smu_disable_gfxoff()
 }
 
 
+// Names for common SOC15 HWIDs (Linux v6.12 soc15_hw_ip.h).
+static const char*
+hwid_name(uint16 hwId)
+{
+	switch (hwId) {
+		case 1: return "MP1";
+		case 2: return "MP2";
+		case 3: return "THM";
+		case 4: return "SMUIO";
+		case 5: return "FUSE";
+		case 6: return "CLKA";
+		case 10: return "PWR";
+		case 11: return "GC";
+		case 12: return "VCN";
+		case 13: return "AUDIO_AZ";
+		case 14: return "ACP";
+		case 15: return "DCI";
+		case 16: return "DCO";
+		case 18: return "DCEAZ";
+		case 24: return "IOHC";
+		case 34: return "MMHUB";
+		case 35: return "ATHUB";
+		case 40: return "OSSSYS";
+		case 41: return "HDP";
+		case 42: return "SDMA0";
+		case 43: return "SDMA1";
+		case 46: return "DF";
+		case 47: return "CLKB";
+		case 48: return "FCH";
+		case 70: return "PCIE";
+		case 271: return "DMU";
+		case 272: return "DIO";
+		case 274: return "DAZ";
+		default: return "IP";
+	}
+}
+
+
+// Dump every IP entry in the IP discovery table (read-only through MM_INDEX).
+static status_t
+path_discovery_all()
+{
+	uint32 memsize = rd(kRccConfigMemsize);
+	PATHLOG("discovery_all: RCC_CONFIG_MEMSIZE 0x%08" B_PRIx32 "\n", memsize);
+	if (memsize == 0 || memsize == 0xffffffff || memsize > (1u << 20))
+		return B_BAD_DATA;
+	uint64 base = ((uint64)memsize << 20) - kDiscoveryTmrOffset;
+
+	uint32 savedIndex = rd(kMmIndex);
+	uint32 savedIndexHi = rd(kMmIndexHi);
+	status_t status = B_OK;
+	uint32 signature = 0;
+	table_read(base, 0, 4, &signature);
+	if (signature != kBinarySignature) {
+		PATHLOG("discovery_all: bad signature 0x%08" B_PRIx32 "\n", signature);
+		status = B_BAD_DATA;
+	}
+	uint16 tableOffset = 0;
+	uint32 tableSignature = 0;
+	uint16 version = 0;
+	if (status == B_OK) {
+		table_read(base, 12, 2, &tableOffset);
+		table_read(base, tableOffset, 4, &tableSignature);
+		table_read(base, tableOffset + 4, 2, &version);
+		if (tableSignature != kTableSignature)
+			status = B_BAD_DATA;
+	}
+	if (status == B_OK) {
+		uint16 dieOffset = 0;
+		uint8 flags = 0;
+		uint16 numIps = 0;
+		table_read(base, tableOffset + 16, 2, &dieOffset);
+		table_read(base, tableOffset + 14 + 16 * 4, 1, &flags);
+		table_read(base, dieOffset + 2, 2, &numIps);
+		bool bases64 = version >= 4 && (flags & 1) != 0;
+		uint32 baseBytes = bases64 ? 8 : 4;
+		PATHLOG("discovery_all: v%u flags 0x%02x numIps %u\n", version, flags,
+			numIps);
+		uint32 at = dieOffset + 4;
+		for (uint16 i = 0; i < numIps && i < 64; i++) {
+			uint8 entry[8];
+			if (!table_read(base, at, 8, entry))
+				break;
+			uint16 hwId = (uint16)(entry[0] | (entry[1] << 8));
+			uint8 inst = entry[2];
+			uint8 numBases = entry[3];
+			uint32 b0 = 0, b1 = 0, b2 = 0;
+			if (numBases > 0)
+				table_read(base, at + 8, 4, &b0);
+			if (numBases > 1)
+				table_read(base, at + 8 + baseBytes, 4, &b1);
+			if (numBases > 2)
+				table_read(base, at + 8 + 2 * baseBytes, 4, &b2);
+			PATHLOG("discovery_all: [%u] %s(%u) inst %u v%u.%u.%u bases %u:"
+				" 0x%x 0x%x 0x%x\n", i, hwid_name(hwId), hwId, inst, entry[4],
+				entry[5], entry[6], numBases, b0, b1, b2);
+			at += 8 + numBases * baseBytes;
+		}
+	}
+	wr(kMmIndexHi, savedIndexHi);
+	wr(kMmIndex, savedIndex);
+	return status;
+}
+
+
+// Read-only SMN + NBIF0 status probe (Linux v6.12, MIT, AMD):
+// - smu_v12_0.h: MP1_Public = 0x03b00000; smu_v12_0.c:56,63:
+//   smnMP1_FIRMWARE_FLAGS = 0x03010024 -> 0x03b10024 via PCIE_INDEX2.
+// - nbio_v7_0.c:34: smnNBIF_MGCG_CTRL_LCLK = 0x1013a05c via PCIE_INDEX2.
+// - nbio_7_0_offset.h (NBIF0 seg 2 = 0x0d20): mmRCC_DOORBELL_APER_EN 0x00c0,
+//   mmREMAP_HDP_MEM_FLUSH_CNTL 0x012d.
+static status_t
+path_smn_probe()
+{
+	static const uint32 kNbif0Seg2 = 0x00000d20u;
+	static const uint32 kSmnMp1FwFlags = 0x03b00000u | 0x03010024u;
+	static const uint32 kSmnNbifMgcgLclk = 0x1013a05cu;
+
+	uint32 doorbellAper = rd(kNbif0Seg2 + 0x00c0u);
+	uint32 hdpRemap = rd(kNbif0Seg2 + 0x012du);
+	PATHLOG("smn_probe: NBIF0 DOORBELL_APER_EN 0x%08" B_PRIx32
+		" REMAP_HDP_MEM_FLUSH 0x%08" B_PRIx32 "\n", doorbellAper, hdpRemap);
+
+	uint32 saved = rd(kPcieIndex2);
+	wr(kPcieIndex2, kSmnMp1FwFlags);
+	rd(kPcieIndex2);
+	uint32 mp1Flags = rd(kPcieData2);
+	wr(kPcieIndex2, kSmnNbifMgcgLclk);
+	rd(kPcieIndex2);
+	uint32 nbifMgcg = rd(kPcieData2);
+	wr(kPcieIndex2, saved);
+
+	PATHLOG("smn_probe: SMN MP1_FIRMWARE_FLAGS(0x%08" B_PRIx32 ") 0x%08"
+		B_PRIx32 " NBIF_MGCG_CTRL_LCLK(0x%08" B_PRIx32 ") 0x%08" B_PRIx32
+		"\n", kSmnMp1FwFlags, mp1Flags, kSmnNbifMgcgLclk, nbifMgcg);
+	return B_OK;
+}
+
+
+// Read-only probe of one DMU segment-3 register:
+// mmDCHVM_CTRL0 = 0x016b, BASE_IDX 3 (DMU seg 3 = 0x9000 -> byte 0x245ac,
+// dcn_2_1_0_offset.h).
+static status_t
+path_dmu_seg3()
+{
+	static const uint32 kSeg3 = 0x9000u;
+	static const uint32 kDchvmCtrl0 = 0x016bu;
+	uint32 byte = (kSeg3 + kDchvmCtrl0) * 4u;
+	PATHLOG("dmu_seg3: reading DCHVM_CTRL0 at byte 0x%" B_PRIx32 "\n", byte);
+	uint32 value = Read32(OUT, byte);
+	PATHLOG("dmu_seg3: DCHVM_CTRL0 0x%08" B_PRIx32 "\n", value);
+	return B_OK;
+}
+
+
 status_t
 dcn21_probe_path(const char* name)
 {
@@ -515,10 +681,17 @@ dcn21_probe_path(const char* name)
 		status = path_vbios_smu_wake();
 	else if (strcmp(name, "smu_disable_gfxoff") == 0)
 		status = path_smu_disable_gfxoff();
+	else if (strcmp(name, "discovery_all") == 0)
+		status = path_discovery_all();
+	else if (strcmp(name, "smn_probe") == 0)
+		status = path_smn_probe();
+	else if (strcmp(name, "dmu_seg3") == 0)
+		status = path_dmu_seg3();
 	else {
 		PATHLOG("unknown path \"%s\" (discovery, mm_index, pcie_index2,"
 			" smu_status, clk_status, dccg_seg1, bus_probe, vbios_smu_wake,"
-			" smu_disable_gfxoff)\n", name);
+			" smu_disable_gfxoff, discovery_all, smn_probe, dmu_seg3)\n",
+			name);
 		return B_BAD_VALUE;
 	}
 	PATHLOG("%s: done in %" B_PRId64 " us\n", name, system_time() - start);

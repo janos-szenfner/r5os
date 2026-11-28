@@ -8,6 +8,23 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-28 - Display: round 3 ranked DMU analysis, read-only discovery/SMN/seg3 probes, and Linux live USB comparison plan
+
+- Problem (round 2 stick, `43ecd0a501`, `generated/hdmi-logs/round-2-boots-0-3.syslog`):
+  - `bus_probe` confirmed `NBIF0` (`EPF0_STRAP0 0x0`, `BIF_FB_EN 0x3`) and `MMHUB` (`FB_LOCATION_BASE 0xf400`, `TOP 0xf41f`) answer in 559 µs.
+  - Both SMU wake messages were accepted by SMU firmware `0x00404800` (64.72.0, Barcelo/Green Sardine): `SetDisplayCount(1)` (`resp 0x1 out 0x1`) and `DisableGfxOff` (`resp 0x1`, `SMUIO_GFX_MISC_CNTL 0x5`, verified `PWR_GFXOFF_STATUS = (0x5 & 0x6) >> 1 = 2` = Not in GFXOFF per `smuio_12_0_0_sh_mask.h` and `smu_v12_0.c:140-156`).
+  - `DC_PINSTRAPS` still returned `0xffffffff` in ~139 ms. BAR5 mapping, DMU bases (`0xc0`, `0x34c0`), direct/indirect paths, `MMHUB`, `NBIF0`, `CLK1`, `GFXOFF`, and `SetDisplayCount(1)` are all ruled out.
+- Change:
+  - Ranked the remaining explanations in `docs/DISPLAY-DCN.md` with Linux `v6.12` citations: (1) PSP loading `green_sardine_dmcub.bin` (`GFX_FW_TYPE_DMUB`, `amdgpu_dm.c:122, 2412-2421`, `amdgpu_psp.c:2531-2532, 2961-2982`) before `dm_hw_init()`, (2) Barcelo (`1002:15e7`, SMU `0x00404800`) IP discovery variant differences across all IPs (`DCI`/`DCO`/`DIO`/`HDP`/`ATHUB` + DMU seg 3), (3) NBIO/SMN/HDP state (`MP1_FIRMWARE_FLAGS`, `NBIF_MGCG_CTRL_LCLK`, `REMAP_HDP_MEM_FLUSH_CNTL`), and (4) OEM/firmware register firewall on HP `103c:8a31`.
+  - `dcn21_paths.cpp`: added three read-only paths behind `dcn_probe_path` (off by default, one per boot, crash marker): `discovery_all` (dumps every IP entry in the IP discovery table), `smn_probe` (`MP1_Public | smnMP1_FIRMWARE_FLAGS = 0x03b10024` and `smnNBIF_MGCG_CTRL_LCLK = 0x1013a05c` via `PCIE_INDEX2`, plus direct BAR5 `NBIF0` `RCC_DOORBELL_APER_EN` and `REMAP_HDP_MEM_FLUSH_CNTL`), and `dmu_seg3` (`mmDCHVM_CTRL0` at DMU seg 3 byte `0x245ac`, `dcn_2_1_0_offset.h`).
+  - `boot-next`: added `boot-next dcndiag3` (3 boots: `discovery_all` → `smn_probe` → `dmu_seg3`, saving `~/dcndiag3/boot<n>.txt`, removing settings file after boot 3).
+  - Documented an optional Linux live USB comparison (reading `/sys/kernel/debug/dri/0/amdgpu_regs`, `amdgpu_debugfs.c:192-245`, plus `dmesg` and `amdgpu_firmware_info`) in `generated/hdmi-handover/round-3.md`.
+- Tested:
+  - `scripts/build-locked.sh` in WSL from `R5OS-hdmi-gemini`: `jam_exit=0`, `mesa_exit=0`, `ok egl vendor`.
+  - `boot-next dcndiag3` host test (`BOOT_NEXT_YES=0`): `discovery_all` → `smn_probe` → `dmu_seg3` → settings file removed, `boot1.txt`..`boot3.txt` saved.
+  - QEMU/KVM (`-cpu host -smp 2`, private copy of `r5-os.image`): booted cleanly to 1280×800 rendered screen (no AMD GPU in QEMU, so DCN skips cleanly).
+- Limits: not run on the 5625U yet; `discovery_all`, `smn_probe`, `dmu_seg3`, and the optional Linux live USB check await the round-3 stick.
+
 ## 2026-11-28 - Display: round 2 DMU reachability diagnostics (MMHUB/NBIF0, VBIOS SMU wake, DisableGfxOff) and air/OS multi-screen audit
 
 - Problem (round 1 stick, `bdcdabb138`, `generated/hdmi-logs/round-1-boots-0-3.syslog`):
