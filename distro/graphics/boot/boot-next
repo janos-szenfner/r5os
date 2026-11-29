@@ -625,6 +625,102 @@ if [ "$1" = dcn10 ] || { [ -z "$1" ] && [ -f "$file" ] \
 	exit 0
 fi
 
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+# SPDX-License-Identifier: MIT
+# DisplayPort over USB-C, round 1 (docs/DISPLAY-DCN.md, "DisplayPort over
+# USB-C"; generated/hdmi-handover/dp-round-1.md). A monitor on a USB-C port.
+# Boot 0 runs with defaults (DP logged only). "boot-next dp1" saves boot 0
+# and then runs 3 opt-in boots:
+#   boot 1: dcn_dp_aux (HPD, Alt Mode, AUX, DPCD caps, EDID over AUX)
+#   boot 2: + dcn_dp_modeset (link training, the stream, colour squares)
+#   boot 3: + dcn_dp_hpd_watch (unplug and plug the cable once)
+# Then the settings file is removed. Saved in ~/dp1/boot<n>.txt.
+if [ "$1" = dp1 ] || { [ -z "$1" ] && [ -f "$file" ] \
+		&& grep -q '^dcn_dp1_boot' "$file"; }; then
+	dp1=$home/dp1
+	mkdir -p "$dp1" "$(dirname "$file")"
+	if [ "$1" = dp1 ]; then
+		cur=0
+		next=1
+	else
+		cur=$(sed -n 's/^dcn_dp1_boot[[:space:]]*\([123]\).*/\1/p' \
+			"$file" | head -n 1)
+		case $cur in
+		1) next=2 ;;
+		2) next=3 ;;
+		3) next=done ;;
+		*)
+			echo "FAIL dp1: unknown boot '$cur' in $file"
+			exit 1
+			;;
+		esac
+	fi
+	grep -E 'radeon_hd: dcn|last start step|GFX9 scratch|PSP first-pass|PSP DMUB' \
+		"${R5_SYSLOG:-/var/log/syslog}" > "$dp1/boot$cur.txt" 2>/dev/null
+	echo "boot-next: saved $(wc -l < "$dp1/boot$cur.txt") lines in" \
+		"$dp1/boot$cur.txt"
+	rm -f "$file"
+	label=
+	case $next in
+	1)
+		label="DP detection (AUX, DPCD, EDID, Alt Mode)"
+		{
+			echo "dcn_dp_aux true"
+			echo "dcn_dp1_boot 1"
+		} > "$file"
+		;;
+	2)
+		label="DP link training and stream (colour squares)"
+		{
+			echo "dcn_dp_aux true"
+			echo "dcn_dp_modeset true"
+			echo "dcn_dp1_boot 2"
+		} > "$file"
+		;;
+	3)
+		label="DP + hotplug watch (unplug and plug once)"
+		{
+			echo "dcn_dp_aux true"
+			echo "dcn_dp_modeset true"
+			echo "dcn_dp_hpd_watch true"
+			echo "dcn_dp1_boot 3"
+		} > "$file"
+		;;
+	done)
+		if [ -f "$file" ]; then
+			echo "FAIL dp1: $file is still there"
+			exit 1
+		fi
+		;;
+	esac
+	echo "$next" > "$dp1/next"
+	if [ -n "$label" ]; then
+		echo "boot-next: next boot is dp1 boot $next ($label)"
+	else
+		echo "boot-next: dp1 done, settings file removed"
+	fi
+	echo "boot-next: settings file $file"
+	if [ "${BOOT_NEXT_YES:-1}" = 0 ] || [ "$next" = done ]; then
+		echo PASS
+		exit 0
+	fi
+	printf 'boot-next: restart? [y] '
+	read ans
+	if [ "$ans" != y ]; then
+		echo "FAIL not restarted (the settings are written)"
+		exit 1
+	fi
+	echo PASS
+	sync
+	if ! shutdown -r; then
+		echo "FAIL shutdown -r did not start"
+		exit 1
+	fi
+	exit 0
+fi
+# SPDX-SnippetEnd
+
 # Display round 6 stick plan (docs/DISPLAY-DCN.md, round 6):
 # Boot 0 runs with defaults (no settings file), testing variant (b)
 # (dcn_psp_dmub_first true) + 0xDEADBEEF + DC_PINSTRAPS + step 1/2a.

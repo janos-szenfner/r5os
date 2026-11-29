@@ -487,6 +487,10 @@ dcn21_read_hpd(const dcn_connector_state* state)
 	}
 	return sense || pin;
 }
+status_t dcn21_dp_probe(uint32 connector, bool hasI2c, uint8 i2cId,
+	bool hasHpd, uint8 hpdPin);
+status_t dcn21_dp_start(uint32 connector);
+void dcn21_dp_watch_start();
 
 
 const dcn_ops gDcn21Ops = {
@@ -499,4 +503,7 @@ const dcn_ops gDcn21Ops = {
 	dcn21_head_start,
 	dcn21_head_stop,
 	dcn21_read_hpd,
+	dcn21_dp_probe,
+	dcn21_dp_start,
+	dcn21_dp_watch_start,
 };

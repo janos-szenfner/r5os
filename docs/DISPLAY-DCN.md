@@ -192,6 +192,7 @@ The display code lives inside `radeon_hd`, not in a separate add-on.
 - **One set of files per DCN version**, in `distro/graphics/src/add-ons/accelerants/radeon_hd/`:
   - `dcn_display.cpp`, `dcn_display.h`: version-neutral. The version table, the crash marker, the DCN lock, the switch-off, the VBIOS `gpio_pin_lut` lookup, EDID helpers, the connector loop.
   - `dcn21_hotplug.cpp` (steps 1 and 2a), `dcn21_head.cpp` (step 2), `dcn21_regs.h`: DCN 2.1 only, behind one `dcn_ops` table (`gDcn21Ops`).
+  - DisplayPort: `dcn21_aux.cpp`, `dcn21_dp.cpp`, `dcn21_dp.h`, `dcn21_dp_regs.h`; `dcn21_head.h` shares the pipe part of the head (section "DisplayPort over USB-C").
 - **One table picks the version.** The radeon_hd device table (`driver.cpp`) already gives every PCI ID its display version (`RHD_DISPLAY_DCN, 2, 1` for `15e7`, `1636`, `1638`, `164c`). `kDcnVersions[]` in `dcn_display.cpp` maps that version to its `dcn_ops`. No PCI ID appears in the DCN code.
 - **A later AMD generation** (for example DCN 3.x) is a new `dcnNN_*` set and one row in `kDcnVersions[]`. Nothing else changes.
 
@@ -551,14 +552,93 @@ Read again: `src/servers/app/DisplayLayout.{h,cpp}` and `src/preferences/screen/
 - DP over USB-C stays out (next section).
 - Not run on the 5625U yet. QEMU has no DCN GPU: there the accelerant has no outputs and app_server has one screen.
 
-## DP over USB-C, next
+## DisplayPort over USB-C
 
-The 5625U exposes two external DisplayPort outputs (`DP-1`, `DP-2`) over its USB-C ports in addition to `HDMI-A-1` (confirmed by Arch Linux live USB in Round 3). Step 1 (`dcn_display.cpp`) now logs external `VIDEO_CONNECTOR_DP` connectors with their VBIOS HPD and I2C/AUX records without touching AUX, link training, or modeset. Once HDMI works, DP over USB-C builds on the same DCN 2.1 pipes (HUBP → DPP → MPC → OPP → OPTC → DIG) and adds four DP-specific pieces (all MIT in Linux `v6.12` under `drivers/gpu/drm/amd/display/`):
+Status 29 Nov 2026: written, opt-in, not run on the 5625U. Branch `claude/displayport-usbc`, stacked on the HDMI branch (PR #4712).
 
-- **AUX channel & DPCD/EDID reads:** DCN 2.1 `DP_AUX` engine (replacing I2C DDC bit-bang for DP sinks; Linux `dc/dce/` AUX engine and `dc/link/link_detection.c` for DPCD capability reads and I2C-over-AUX EDID).
-- **Link training:** clock recovery (CR) and channel equalization (EQ) sequences, voltage swing / pre-emphasis negotiation over AUX DPCD (`dc/link/protocols/` link training and `dc/dio/dcn10/dcn10_link_encoder.c`).
-- **DP stream & link encoder programming:** Main Stream Attributes (MSA), TU size / Nvid / Mvid, and DIG DP mode (`dc/dio/dcn10/dcn10_stream_encoder.c`, `dc/dcn21/dcn21_link_encoder.c`, `dc/link/link_dpms.c`).
-- **USB-C PHY & DP Alt Mode:** Renoir/Green Sardine USB-C combo PHY lane/orientation muxing and PHY power-up via DMUB (`dmub/src/dmub_srv.c`, `dmub/src/dmub_dcn21.c`, `dc/dcn21/dcn21_link_encoder.c`) once `dm_dmub_hw_init()` brings up the DMUB command mailbox.
+The 5625U has two DisplayPort outputs on its USB-C ports (`DP-1`, `DP-2` under Linux, round 3), next to `HDMI-A-1`. The DP path reuses the HDMI head's pipe part (OTG, OPP, FMT, DPG colour squares; `dcn21_head.h`) and adds what is DP's own, in new files: `dcn21_aux.cpp` (AUX), `dcn21_dp.cpp` (detection, Alt Mode, training, stream, hotplug), `dcn21_dp_regs.h`, `dcn21_dp.h`. In the shared files: `dcn21_head.cpp` exports the pipe functions and takes the DP DTO for a DP head (`head.dp`); `dcn_display.cpp` calls the DP probe and start; `dcn_ops` has three new entries at the end.
+
+### The switches (radeon_hd settings, all off)
+
+| Setting | What runs | Writes |
+|---|---|---|
+| `dcn_dp_aux true` | HPD enable and filter, the Alt Mode state, AUX init, DPCD caps, source OUI, EDID over AUX | the HPD block of the DP connector, its AUX engine and DDC pad mode; on the sink the OUI and `DP_SET_POWER` |
+| `dcn_dp_modeset true` | + DMUB start, link verify (training with fallback), the stream on a free OTG, DPG colour squares | + the PHY (VBIOS tables in the DMCUB), DIG and DP block of that connector, a free OTG/OPP, the DP DTO of that OTG |
+| `dcn_dp_hpd_watch true` | + a thread that polls HPD every 100 ms: unplug turns the head off, plug probes and starts once more, a short pulse is handled as Linux does | as above |
+
+Crash marker steps: `dp-probe`, `dp-head`, `dp-link-loss`, and inside them `head-<nn>-<step>` with `dp-phy-reset-wa`, `dp-verify`, `dp-fmt`, the shared `otg-clocks` to `otg-enable`, `dp-dig-connect`, `dp-encoder-setup`, `dp-train`, `dp-reconfigure`, `dp-enable-stream`, `dp-unblank`. A failure other than "no sink", "not supported", "busy" or "no DMUB" switches DCN off for the boot, as for HDMI. The eDP panel's DIG (the one with a front end) is refused, as for HDMI; the HDMI head and its DIG are not touched.
+
+### The sequence, side by side with Linux (v6.12)
+
+Detection (`dcn_dp_aux`):
+
+| # | Linux | R5 (`dcn21_dp.cpp`, `dcn21_aux.cpp`) |
+|---|---|---|
+| 1 | `dcn21_link_encoder_create()`: AUX engine = DDC line - 1; HPD source from the VBIOS | the same, through `gpio_pin_lut` as step 1 |
+| 2 | `dcn21_link_encoder_construct()`: `DP_IS_USB_C`, HBR2/HBR3 from the VBIOS encoder caps record (`bios_parser2.c`) | `encoder.capabilities` (`0x100` USB-C, `0x02` HBR2, `0x08` HBR3); 0 is read as "no record" (Linux then keeps HBR3) |
+| 3 | `dcn10_link_encoder_enable_hpd()`, `link_hpd.c program_hpd_filter()` (DP: connect 80 ms, disconnect 0); connected is `DC_HPD_SENSE_DELAYED` (`hw_hpd.c get_value()` in interrupt mode) | the same; 100 ms wait when R5 had to enable HPD itself |
+| 4 | `link_detection.c wait_for_entering_dp_alt_mode()`: `dcn20_link_encoder_is_in_alt_mode()` (`RDPCSTXn_RDPCSTX_PHY_CNTL6.DPALT_DISABLE == 0`), 400 x 500 us | the same |
+| 5 | `enc2_hw_init()`: `AUX_DPHY_RX_CONTROL0`, `TX_CONTROL`, `RX_CONTROL1` from the VBIOS golden table (`dce_info` v4.4, version 1) or `0x103d1110`/`0x21c7a`; `dcn10_aux_initialize()` | the same; the boot logs which |
+| 6 | `retrieve_link_cap()`: AUX timeout 3.2 ms; LTTPR caps not read on DCN 2.1 (`vbios_lttpr_aware` false); `wake_up_aux_channel()`; source OUI `00 00 1a` and device id; 30 ms; caps at `0x000` (3 tries); timeout 552 us; extended caps `0x2200`, `0x2210` | the same, in that order |
+| 7 | EDID: DRM `drm_do_get_edid()` over `drm_dp_i2c_xfer()` (I2C over AUX, 16-byte pieces, MOT) | block 0 the same way; the extension count is logged |
+| — | one AUX transaction: `dce_aux_transfer_raw()` (acquire: pad to AUX mode, engine enable + reset, SW request; submit; status; reply), retried by DRM (`drm_dp_dpcd_access()` 32 tries; `drm_dp_i2c_do_msg()` 7 plus I2C defers) | the same |
+
+Start (`dcn_dp_modeset`):
+
+| # | Linux | R5 |
+|---|---|---|
+| 8 | `verify_link_capability()` (destructive for an SST 8b/10b sink): `apply_usbc_combo_phy_reset_wa()` (true for DCN 2.1), `dp_verify_link_cap()` at the common limit of encoder and sink (USB-C not in DP4 mode: 2 lanes), fallback by `decide_fallback_link_setting()`, 2 attempts | the same |
+| 9 | `decide_dp_link_settings()`: the lowest rate x lanes that carries the stream | the same (RGB 8 bpc) |
+| 10 | `resource_map_clock_resources()`: a DP stream takes the DP DTO; `dce112_program_pix_clk()` sends SetPixelClock with `ATOM_DP_DTO`, DP mode, no resync | `dcn21_enable_stream_timing()` with `head.dp`: the same; checks `DP_DTO0_ENABLE` |
+| 11 | `dce110_apply_single_controller_ctx_to_hw()`: FMT (DP gets the dynamic expansion), OTG timing, DPG, OTG on, VUPDATE, `dig_connect_to_otg` | the HDMI head's functions, unchanged |
+| 12 | `link_set_dpms_on()`: `dcn10_link_encoder_setup(DP)` (`DIG_MODE 0`), `setup_dio_stream_attribute()` (stereo sync, MSA by `enc1_stream_encoder_dp_set_stream_attribute()`, SDP splitting) | the same |
+| 13 | `enable_link_dp()`: source OUI, `perform_link_training_with_retries()` (4 tries, 50 ms more each time, `setup_stream_encoder()` first) | the same |
+| 14 | `dp_enable_link_phy()`: `dcn21_link_encoder_acquire_phy()` (USB-C: `DPALT_DISABLE_ACK 0`, 40 us, check; `DP_REF_CLK_EN 1`), `enc1_configure_encoder()`, VBIOS transmitter enable (DP mode, symbol clock = rate x 27 MHz), `DP_SET_POWER D0` | the same; the table runs in the DMCUB |
+| 15 | `dp_perform_link_training()`: exit training, channel coding 8b/10b, spread 0.5 %, lane count and enhanced framing (with `POST_LT_ADJ_REQ_GRANTED` below TPS4), rate; CR (TPS1, 5 tries at the same swing, 100 in all, interval from `0x00e`), EQ (TPS4, else TPS3, else TPS2; 6 tries); lane settings maximised over the lanes and sent as VBIOS `SETUP_VSEMPH` once per lane; exit; `dp_transition_to_video_idle()` (link loss check 5 ms later, or the post-LT adjust sequence) | the same |
+| 16 | FEC ready and enable | not done (below) |
+| 16b | `link_set_dpms_on()`: `link_enc->funcs->setup()` again after `enable_link()` ("workaround for the incorrect value being applied from transmitter control"); the OTG test pattern off | the setup again (`dig after training` line); R5 never turns the OTG test pattern on |
+| 17 | `dcn20_enable_stream()`: `connect_dig_be_to_fe` again | the same |
+| 18 | `enc2_stream_encoder_dp_unblank()`: M/N (`N 0x8000`), stream off, `DIG_START` pulse, steer FIFO reset, `DP_VID_STREAM_ENABLE` | the same |
+| — | — | added: `chain` read-back lines and a final check (DTO, BE in DP mode with its FE, `DIG_ENABLE`, symbol clock, training complete, `DP_VID_STREAM_STATUS`, no DIO FIFO error, the sink's lane status) |
+
+Hotplug (`dcn_dp_hpd_watch`): Linux gets the HPD and HPD-RX interrupts (`amdgpu_dm`). R5 polls `DC_HPD_INT_STATUS` every 100 ms and acks `DC_HPD_INT_ACK` and `DC_HPD_RX_INT_ACK`. Short pulse, as `dp_handle_hpd_rx_irq()`: the IRQ data from `0x200` (`0x2002` ESI from DPCD 1.4), an automated test request cleared, and on link loss (`dp_parse_link_loss_status()`, sink in D0) `dp_handle_link_loss()`: blank, PHY off, dpms on again at the same link. Long pulse: unplug turns the head off (`link_set_dpms_off()`: blank, PHY off, pipe off); plug probes again and starts once.
+
+### DP Alt Mode on this chip
+
+amdgpu does no Alt Mode negotiation on DCN 2.1: the USB-C side (the PD controller and its firmware, outside the GPU) muxes the lanes, and the display block reads the result in `RDPCSTXn_RDPCSTX_PHY_CNTL6`: `DPALT_DISABLE` (0 = in Alt Mode), `DPALT_DP4` (four lanes), plus `DPALT_DISABLE_ACK` and `DP_REF_CLK_EN`, which the driver sets. The DMUB command `TRANSMITTER_QUERY_DP_ALT` (`dmub_cmd.h`, 26) is used only from DCN 3.1 on (`dcn31_dio_link_encoder.c query_dp_alt_from_dmub()`); R5 says so in the log and reads the register, as Linux does on DCN 2.1.
+
+### Deliberate differences
+
+- **No FEC.** Linux makes FEC ready before training when the sink can (`dp_set_fec_ready()`) and turns it on after. FEC is needed only for DSC, which R5 does not have. A later step.
+- **No MST, no DSC, no audio, no SDP.** SST, RGB 8 bpc, sRGB; Linux sends no VSC SDP for this case either.
+- **DPG colour squares, no plane.** As HDMI step 2: no HUBP fetch, so no watermark or DISPCLK change. A buffer on DP is HDMI step 3 plus this head.
+- **Polling, not the HPD interrupt.** The interrupt belongs in the kernel (`R5_DISPLAY_WAIT_HOTPLUG` below); until then the accelerant polls every 100 ms. `DC_HPD_RX_INT_STATUS` latches, so a short pulse between two polls is not lost.
+- **Verify at start, not at detection.** Linux trains when it detects the sink; R5 does the same training when `dcn_dp_modeset` starts the head, because training powers the PHY.
+- **One mode:** the EDID's first progressive timing the verified link carries.
+- **The DCN lock in the watch.** Since round 10 app_server can start the HDMI head at any time (`R5_DISPLAY_SET_OUTPUT_MODE`), so the DP watch takes the DCN lock (`dcn_lock()`), then its own, before it uses the DMUB inbox, in the same order as the probe.
+- **Not yet in the multi-screen list (round 10).** A DP monitor is not an `r5_display_outputs.h` output yet: that list's HPD poll and probe are the HDMI connector's (DDC bit-bang, which must not run on a DP pad), and app_server needs a plane buffer, which the DP head does not have yet (DPG only). The next step: per-type calls in `dcn_output_*` (`read_hpd` and probe through `dcn21_dp.cpp` for DP), a plane on the DP head, and the connector name `DP-n`.
+
+### Reference trace
+
+The Nov 2026 trace had both DP ports empty: it shows the AUX init, no DP link. The next Linux boot runs `scripts/hw-trace/capture-dp.sh` (on the stick as `dp.sh` next to `trace.sh`) with a monitor on USB-C. The mmiotrace of amdgpu's load then holds the AUX, DPCD, EDID, training and stream writes; `drm.debug 0x106` logs every AUX transaction and the training; the DPCD, `link_settings`, `phy_settings` and the PHY Alt Mode register are saved; one unplug and plug logs the hotplug. The write-by-write diff against R5 follows that capture (`docs/HARDWARE-BRINGUP.md`).
+
+### Expected lines
+
+Boot 1 (`dcn_dp_aux`, a monitor on USB-C):
+
+```
+radeon_hd: dcn dp: connector N DP encoder 0x.. enum . -> dig D, caps 0x01.. (usb-c 1), i2c 0x.. -> aux A, hpd pin 0x.. -> HPDh; TRANSMITTER_QUERY_DP_ALT is DCN 3.1+, ...
+radeon_hd: dcn dp: connector N hpdh status 0x........ sense 1; usb-c 1 alt mode 1 (cntl6 0x........ dp4 0|1)
+radeon_hd: dcn dp: vbios dce_info 4.x (... bytes)
+radeon_hd: dcn dp: auxA init (vbios golden table|enc2_hw_init defaults): ...
+radeon_hd: dcn dp: connector N dpcd 1.x max HBRn x4 tps3 . tps4 . ...
+radeon_hd: dcn dp: connector N edid over aux: n extension block(s)
+radeon_hd: dcn dp: connector N connected yes (aux n transactions, 0 failed)
+```
+
+Boot 2 (`dcn_dp_modeset`): the lines above, then `link limit`, `phyD on HBRn x4: No error`, `training HBRn x4: success (vs . pe ., tps.)`, `verified link`, `dp dtoO: rate 0x...1. ...`, `otgO control ... frames a -> b in 100 ms`, `chain after training`, `unblank: m ... n 32768`, `chain ok: ...`, `head on: ...`, and colour squares on the monitor.
+
+Boot 3 (`dcn_dp_hpd_watch`): after an unplug `connector N hpd low (unplugged)` and `head off: unplugged`; after the plug `hpd high (plugged)`, the probe lines and `start after plug: No error`.
 
 ## Kernel interface
 
@@ -590,6 +670,8 @@ Checked 27 Nov 2026 on Linux `v6.12`: every file named in this document carries 
 Read for step 2, all MIT, all under `drivers/gpu/drm/amd/display/dc/`: `hwss/dcn20/dcn20_hwseq.c`, `hwss/dcn21/dcn21_init.c`, `hwss/dce110/dce110_hwseq.c`, `hwss/dcn10/dcn10_hwseq.c`, `optc/dcn10/dcn10_optc.c`, `optc/dcn20/dcn20_optc.c`, `opp/dcn10/dcn10_opp.c`, `opp/dcn20/dcn20_opp.c`, `mpc/dcn20/dcn20_mpc.c`, `dccg/dcn21/dcn21_dccg.c`, `dce/dce_clock_source.c`, `bios/command_table2.c`, `bios/dce112/command_table_helper2_dce112.c`, `dio/dcn10/dcn10_stream_encoder.c`, `dio/dcn10/dcn10_link_encoder.c`, `link/link_dpms.c`, `link/hwss/link_hwss_dio.c`, `link/link_factory.c`, `core/dc_resource.c`, `inc/hw/hw_shared.h`.
 
 Also checked for steps 3 and 4: `amdgpu_dm/amdgpu_dm.c`, `dmub/src/dmub_srv.c`, `clk_mgr/dcn21/rn_clk_mgr.c`, `rn_clk_mgr_vbios_smu.c`, `optc/dcn20/dcn20_optc.c`, `hubp/dcn21/dcn21_hubp.c`, `dccg/dcn20/dcn20_dccg.c`, `dcn21/dcn21_link_encoder.c`: all MIT.
+
+Read for DisplayPort (29 Nov 2026), all AMD MIT under `drivers/gpu/drm/amd/`: `display/dc/dce/dce_aux.c`, `dce_aux.h`, `dce_clock_source.c`; `display/dc/dcn21/dcn21_link_encoder.c`; `display/dc/dio/dcn10/dcn10_link_encoder.c`, `dcn10_stream_encoder.c`, `dio/dcn20/dcn20_link_encoder.c`, `dcn20_stream_encoder.c`, `dio/dcn31/dcn31_dio_link_encoder.c`; `display/dc/link/link_detection.c`, `link_dpms.c`, `link_factory.c`, `hwss/link_hwss_dio.c`, `protocols/link_dp_training.c`, `link_dp_training_8b_10b.c` and `.h`, `link_dp_capability.c`, `link_dp_phy.c`, `link_dp_irq_handler.c`, `link_hpd.c`, `link_ddc.h`; `display/dc/gpio/hw_ddc.c`, `hw_hpd.c`, `ddc_regs.h`, `gpio/dcn21/hw_factory_dcn21.c`; `display/dc/bios/bios_parser2.c`, `command_table2.c`; `display/dc/resource/dcn21/dcn21_resource.c`; `display/dc/dc_dp_types.h`, `display/include/dal_types.h`, `link_service_types.h`, `i2caux_interface.h`; `display/dmub/inc/dmub_cmd.h`; `display/amdgpu_dm/amdgpu_dm_mst_types.c`; `include/asic_reg/dpcs/dpcs_2_1_0_offset.h`, `dpcs_2_1_0_sh_mask.h`. And `drivers/gpu/drm/display/drm_dp_helper.c` and `include/drm/display/drm_dp.h` (DRM, Copyright 2009 Keith Packard, a permissive notice: "Permission to use, copy, modify, distribute, and sell this software"), read for the AUX retry rule and the DPCD addresses only.
 
 R5 writes its own code from these and cites them; it does not paste them. MIT-to-MIT would allow copying, but the R5 code is much smaller than DC and has its own structure. The register offsets are facts taken from the headers. The DMCUB firmware is not used; if a later step needs it, it is a firmware blob under AMD's firmware licence (`LICENSE.amdgpu` in linux-firmware), checked in `docs/LICENSING.md` like the GFX blobs.
 

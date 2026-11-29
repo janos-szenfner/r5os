@@ -70,6 +70,14 @@ struct dcn_ops {
 	// Round 10: the hot-plug detect of a probed connector, reads only and
 	// without a log line (polled every 500 ms).
 	bool		(*read_hpd)(const dcn_connector_state* state);
+	// DisplayPort (docs/DISPLAY-DCN.md, "DisplayPort over USB-C"); may be
+	// NULL. Probe: HPD, DP Alt Mode, AUX, DPCD caps, EDID (dcn_dp_aux).
+	// Start: link training and the stream (dcn_dp_modeset). Watch: HPD long
+	// and short pulses after the start (dcn_dp_hpd_watch).
+	status_t	(*dp_probe)(uint32 connector, bool hasI2c, uint8 i2cId,
+					bool hasHpd, uint8 hpdPin);
+	status_t	(*dp_start)(uint32 connector);
+	void		(*dp_watch_start)();
 };
 
 // Round 10: the accelerant hooks of r5_display_outputs.h (dcn_display.cpp).
@@ -94,6 +102,11 @@ bool dcn_marker_arm(const char* step);
 void dcn_marker_clear();
 // Round 8: a step inside an armed marker (counter + fsynced step log).
 void dcn_step(const char* step);
+
+// The DCN lock, for a DCN thread outside the probe (the DP hotplug watch):
+// the DMUB inbox and the heads are used under it.
+void dcn_lock();
+void dcn_unlock();
 
 // A failed step switches DCN off for the rest of this boot.
 void dcn_switch_off(const char* why);

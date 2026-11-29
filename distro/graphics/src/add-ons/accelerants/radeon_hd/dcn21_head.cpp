@@ -69,6 +69,8 @@
 #include "accelerant_protos.h"
 #include "bios.h"
 #include "connector.h"
+#include "dcn21_dp_regs.h"
+#include "dcn21_head.h"
 #include "dcn21_regs.h"
 #include "edid.h"
 
@@ -177,34 +179,7 @@ static_assert(sizeof(dcn21_dig_transmitter_control_v1_6) == 16,
 	"transmitter control v1.6");
 
 
-// The pipe being started. Bounds are checked once in dcn21_head_start().
-struct dcn21_head {
-	uint32		otg;		// instance 0..3; OPP, DPG and FMT use the same
-	uint32		dig;		// instance 0..4 = transmitter = PHY
-	uint32		pll;		// COMBOPHY PLL index = PHY (round 8)
-	int32		hpd;		// 0-based
-	int32		ddcPad;		// for SCDC (round 9), -1 unknown
-	uint8		encoderObject;
-	uint8		connectorObject;
-	dcn_timing	timing;
-	// Round 6 options (all off by default so dcn_hdmi_modeset alone stays DVI + DPG).
-	bool		hdmiSignal;		// dcn_hdmi_signal: HDMI vs DVI signalling
-	bool		hdmiAvi;		// dcn_hdmi_avi: CEA-861 AVI infoframe
-	bool		hdmiLimited;	// dcn_hdmi_limited_range: RGB limited vs full
-	bool		hdmiScramble;	// dcn_hdmi_scrambling: HDMI 2.0 scrambling
-	bool		realPlane;		// dcn_hdmi_plane: Step 3 VRAM buffer via HUBP/DPP/MPC
-	// What has been turned on, so dcn21_head_off() undoes exactly that.
-	bool		clocksOn;
-	bool		pixelClockOn;
-	bool		oppClockOn;
-	bool		otgStarted;
-	bool		beConnected;
-	bool		phyOn;
-	bool		planeOn;
-	// Round 10: the plane's buffer (CPU view in this team), for app_server.
-	uint8*		planeCpu;
-	uint32		planePitchBytes;
-};
+// struct dcn21_head is in dcn21_head.h (shared with dcn21_dp.cpp).
 
 
 // Set when a register read all ones during the start: the block stopped
@@ -374,7 +349,7 @@ dcn21_dmub_vbios(uint8 subType, uint8 payloadBytes, const void* payload,
 }
 
 
-static status_t
+status_t
 dcn21_run_table(int index, const void* params, size_t bytes)
 {
 	status_t status;
@@ -394,7 +369,33 @@ dcn21_run_table(int index, const void* params, size_t bytes)
 }
 
 
-static int32
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+// For dcn21_dp.cpp (dcn21_head.h).
+bool
+dcn21_dmub_ready()
+{
+	return sDmubReady;
+}
+
+
+bool
+dcn21_head_access_lost()
+{
+	return sAccessLost;
+}
+
+
+void
+dcn21_head_reset_access()
+{
+	sAccessLost = false;
+}
+// SPDX-SnippetEnd
+
+
+int32
 dcn21_transmitter(const encoder_info& encoder)
 {
 	// link_factory.c translate_encoder_to_transmitter().
@@ -430,7 +431,7 @@ dcn21_transmitter(const encoder_info& encoder)
 // (optc1_enable_optc_clock(false)) and the PLL
 // (dce110_clock_source_power_down: setpixelclock with pixel clock 0).
 // Writes stop if the block stops answering.
-static void
+void
 dcn21_head_off(const dcn21_head& head)
 {
 	uint32 dig = head.dig * DCN21_DIG_STRIDE;
@@ -472,7 +473,9 @@ dcn21_head_off(const dcn21_head& head)
 		dcn21_update(DCN21_OPTC_INPUT_CLOCK_CONTROL + odm,
 			DCN21_OPTC_INPUT_CLK_GATE_DIS | DCN21_OPTC_INPUT_CLK_EN, 0);
 	}
-	if (head.pixelClockOn) {
+	// DisplayPort: the DP DTO is not powered down
+	// (dce110_clock_source_power_down() returns for dp_clk_src).
+	if (head.pixelClockOn && !head.dp) {
 		dcn21_set_pixel_clock_v1_7 clock;
 		memset(&clock, 0, sizeof(clock));
 		clock.pll_id = (uint8)(kAtomComboPhyPll0 + head.pll);
@@ -492,7 +495,7 @@ dcn21_head_off(const dcn21_head& head)
 // 8 bpc RGB and the default dither option (DITHER_OPTION_SPATIAL8), and
 // clamping CLAMPING_FULL_RANGE (0, the value a new stream has); then
 // opp1_set_dyn_expansion() for a DVI signal (only the reset).
-static void
+void
 dcn21_program_fmt(uint32 opp, bool hdmi)
 {
 	// opp1_set_truncation(): TRUNCATE_ENABLED 0.
@@ -542,7 +545,7 @@ dcn21_program_fmt(uint32 opp, bool hdmi)
 
 // optc1_set_drr() with zero parameters: only optc2_setup_manual_trigger().
 // Then optc1_set_static_screen_control(event 0, 2 frames).
-static void
+void
 dcn21_drr_and_static_screen(uint32 otgIndex)
 {
 	uint32 otg = otgIndex * DCN21_OTG_STRIDE;
@@ -646,7 +649,7 @@ dcn21_check_chain(const dcn21_head& head)
 
 // dcn20_enable_stream_timing(), for one OTG without ODM. Returns an error
 // instead of waiting without a limit.
-static status_t
+status_t
 dcn21_enable_stream_timing(dcn21_head& head)
 {
 	const dcn_timing& t = head.timing;
@@ -686,6 +689,19 @@ dcn21_enable_stream_timing(dcn21_head& head)
 	clock.encoder_mode = head.hdmiSignal ? kAtomEncoderModeHdmi
 		: kAtomEncoderModeDvi;
 	clock.crtc_id = (uint8)o;
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	// DisplayPort: the stream's clock source is the DP DTO (dcn21_resource.c
+	// pool->dp_clock_source; resource_map_clock_resources() for a DP
+	// signal). dce112_program_pix_clk() sends SetPixelClock with pll_id
+	// ATOM_DP_DTO (atomfirmware.h 11), the DP encoder mode
+	// (ATOM_ENCODER_MODE_DP 0) and no XTALIN flag, and does no resync.
+	if (head.dp) {
+		clock.pll_id = 11;		// ATOM_DP_DTO
+		clock.encoder_mode = 0;	// ATOM_ENCODER_MODE_DP
+	}
+	// SPDX-SnippetEnd
 	status_t status = dcn21_run_table(kTableSetPixelClock, &clock,
 		sizeof(clock));
 	head.pixelClockOn = true;
@@ -693,6 +709,25 @@ dcn21_enable_stream_timing(dcn21_head& head)
 		strerror(status), dcn21_read_seg1(DCN21_OTG_PIXEL_RATE_CNTL + o * 4));
 	if (status != B_OK)
 		return status;
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	if (head.dp) {
+		// The DMCUB table programs DP_DTOn_PHASE/MODULO and sets DP_DTO0_ENABLE
+		// in OTGn_PIXEL_RATE_CNTL (dcn20_override_dp_pix_clk() names the same
+		// registers). Without the enable the OTG gets no pixel clock.
+		uint32 rate = dcn21_read_seg1(DCN21_OTG_PIXEL_RATE_CNTL + o * 4);
+		HEADLOG("dp dto%" B_PRIu32 ": rate 0x%08" B_PRIx32 " phase %" B_PRIu32
+			" modulo %" B_PRIu32 "\n", o, rate,
+			dcn21_read_seg1(DCN21_DP_DTO_PHASE(o)),
+			dcn21_read_seg1(DCN21_DP_DTO_MODULO(o)));
+		if (rate == 0xffffffff || (rate & DCN21_DP_DTO_ENABLE) == 0) {
+			HEADLOG("dp dto%" B_PRIu32 " not enabled after setpixelclock,"
+				" stopping\n", o);
+			return B_ERROR;
+		}
+	} else {
+	// SPDX-SnippetEnd
 	// dce112_program_pixel_clk_resync(): 8 bpc, so deep colour 0, on the
 	// PHYPLL of this stream's PLL (clk_src_regs[pll] in dcn21_resource.c;
 	// round 8: the trace writes PHYPLLB_PIXCLK_RESYNC_CNTL for HDMI-A-1).
@@ -709,6 +744,11 @@ dcn21_enable_stream_timing(dcn21_head& head)
 			resync);
 		return B_ERROR;
 	}
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	}	// TMDS (left unindented so the HDMI lines above stay as they were)
+	// SPDX-SnippetEnd
 
 	dcn_step("otg-timing");	// round 8
 	// optc1_program_timing().
@@ -1441,9 +1481,11 @@ dcn21_dmub_hw_init()
 
 	// Round 9: step 2 needs the DMCUB (the VBIOS tables run there), so it
 	// starts with dcn_hdmi_modeset too, as amdgpu_dm always starts it.
+	// The DisplayPort start needs it for the same reason (dcn_dp_modeset).
 	if (!dcn_setting("dcn_dmub_hw_init", false)
 		&& !dcn_setting("dcn_hdmi_modeset", false)
-		&& !dcn_setting("multi_screen", false))
+		&& !dcn_setting("multi_screen", false)
+		&& !dcn_setting("dcn_dp_modeset", false))
 		return;
 	if (cntl == 0xffffffff || (cntl & DCN21_DMCUB_ENABLE) != 0) {
 		HEADLOG("dmub_hw_init: not started (cntl 0x%08" B_PRIx32

@@ -8,6 +8,24 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-29 - Display: DisplayPort over USB-C (DCN 2.1), written and opt-in
+
+- Goal: a monitor on the USB-C ports (`DP-1`, `DP-2`) of DCN 2.1 APUs, on top of the HDMI head of PR #4712. Separate PR, stacked on the HDMI branch.
+- Change (new `dcn21_aux.cpp`, `dcn21_dp.cpp`, `dcn21_dp.h`, `dcn21_dp_regs.h`, `dcn21_head.h`; small edits in `dcn21_head.cpp`, `dcn_display.cpp/.h`, `dcn21_hotplug.cpp`), written from Linux v6.12 DC, cited per function in the files and in `docs/DISPLAY-DCN.md`, "DisplayPort over USB-C":
+  - AUX engine as `dce_aux.c` (pad to AUX mode, engine enable + reset, SW arbitration, request, status, reply; timeouts as `dce_aux_configure_timeout()`), the AUX PHY values from the VBIOS golden table or `enc2_hw_init()`'s defaults; DPCD and I2C-over-AUX with the DRM helpers' retry rules (amdgpu goes through them);
+  - detection as `retrieve_link_cap()` for DCN 2.1 (no LTTPR: `vbios_lttpr_aware` is false there), source OUI, caps, extended caps, EDID block 0 over AUX;
+  - DP Alt Mode as Linux does it on this chip: `RDPCSTXn_RDPCSTX_PHY_CNTL6` (`DPALT_DISABLE`, `DPALT_DP4`, the ack and the reference clock), the 200 ms wait, 2 lanes when not in DP4 mode, the USB-C combo PHY reset workaround. `TRANSMITTER_QUERY_DP_ALT` is a DCN 3.1+ DMUB command and is not used;
+  - training as `dp_perform_link_training()` 8b/10b: CR, EQ with TPS4/3/2, lane settings through VBIOS `SETUP_VSEMPH` in the DMCUB, fallback, verify with retries, the lowest link that carries the mode, 4 training attempts at the start, the post-LT adjust sequence, the link loss check;
+  - the stream: DP DTO pixel clock (SetPixelClock `ATOM_DP_DTO` in the DMCUB, `dcn21_enable_stream_timing()` with `head.dp`), DIG in DP mode, MSA, back end to front end, the DIG setup again after training, M/N and unblank; DPG colour squares (no plane);
+  - HPD: enable and DP filter, `DC_HPD_SENSE_DELAYED` as connected; with the watch, unplug turns the head off, plug probes and starts once, a short pulse is handled as `dp_handle_hpd_rx_irq()` (automated test request cleared, retrain on link loss);
+  - `chain <stage>:` read-back and a final `chain ok` / `chain broken: <link>`.
+- Switches, all off: `dcn_dp_aux`, `dcn_dp_modeset` (also starts the DMUB, like `dcn_hdmi_modeset`), `dcn_dp_hpd_watch`. Crash marker steps `dp-probe`, `dp-head`, `dp-link-loss` and `head-<nn>-dp-*`. The panel's DIG, PHY and PLL and the HDMI head are not written; the GFX9 contracts are unchanged.
+- Deliberate differences: no FEC (needed only with DSC), no MST/DSC/audio/SDP, HPD polled every 100 ms instead of the interrupt, verify at start instead of at detection, one mode.
+- New `scripts/hw-trace/capture-dp.sh` (on the stick as `dp.sh` beside `trace.sh`): wraps the unchanged trace capture with a monitor on USB-C, adds `drm.debug 0x106`, the typec state, the PHY Alt Mode, HPD, AUX, DIG, DP and DTO registers before and after, the DPCD of each DP connector, debugfs link and PHY settings, and one unplug/plug. The Nov 2026 trace had both DP ports empty, so the write-by-write diff waits for that capture.
+- `boot-next dp1`: boot 1 detection, boot 2 training and stream, boot 3 the hotplug watch; host test: boots 1 to 3, then the file removed.
+- Mistake: the first build of this branch failed on two compile errors in the new files (`_sPrintf` without `<Debug.h>`, `shared_info->deviceID` is `pciID`); fixed before the second build. In the same round the HPD sense was changed to `SENSE_DELAYED` and the DIG setup after training added, both found by comparing with Linux again before the rebuild.
+- Tested: see the handover `generated/hdmi-handover/dp-round-1.md`. Not run on the 5625U; no DP or USB-C monitor test of any kind.
+
 ## 2026-11-29 - Display: round 10b, the desktop on the HDMI screen, hot plug, and the Display page (opt-in)
 
 - Problem: step 4 only had a second screen in memory; the real HDMI head was a boot test the desktop did not use, a monitor plugged in or out was not seen, and the Display page showed one screen.

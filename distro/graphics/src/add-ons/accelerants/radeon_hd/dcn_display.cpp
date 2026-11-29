@@ -152,6 +152,24 @@ dcn_setting(const char* name, bool defaultValue)
 }
 
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+void
+dcn_lock()
+{
+	pthread_mutex_lock(&sDcnLock);
+}
+
+
+void
+dcn_unlock()
+{
+	pthread_mutex_unlock(&sDcnLock);
+}
+// SPDX-SnippetEnd
+
+
 void
 dcn_switch_off(const char* why)
 {
@@ -853,6 +871,8 @@ dcn_probe_locked()
 	dcn_marker_clear();
 
 	bool started = false;
+	bool dpStarted = false;
+	bool dpProbed = false;
 	uint32 found = 0;
 	uint32 dpFound = 0;
 	for (uint32 id = 0; id < ATOM_MAX_SUPPORTED_DEVICE && !dcn_is_off(); id++) {
@@ -863,10 +883,41 @@ dcn_probe_locked()
 		const dcn_records& records = sRecords[id];
 		if (type == VIDEO_CONNECTOR_DP) {
 			dpFound++;
-			DCNLOG("connector %" B_PRIu32 ": DP (hpd %s 0x%x, i2c/aux %s 0x%x;"
-				" AUX/link training/Alt Mode not implemented yet)\n",
-				id, records.hasHpd ? "yes" : "no", records.hpdPin,
-				records.hasI2c ? "yes" : "no", records.i2cId);
+			// SPDX-SnippetBegin
+			// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+			// SPDX-License-Identifier: MIT
+			// DisplayPort over USB-C (dcn21_dp.cpp), every step opt-in.
+			if (ops->dp_probe == NULL || !dcn_setting("dcn_dp_aux", false)) {
+				DCNLOG("connector %" B_PRIu32 ": DP (hpd %s 0x%x, i2c/aux %s"
+					" 0x%x; dcn_dp_aux false)\n", id,
+					records.hasHpd ? "yes" : "no", records.hpdPin,
+					records.hasI2c ? "yes" : "no", records.i2cId);
+				continue;
+			}
+			if (!dcn_marker_arm("dp-probe"))
+				break;
+			status_t dpStatus = ops->dp_probe(id, records.hasI2c,
+				records.i2cId, records.hasHpd, records.hpdPin);
+			dcn_marker_clear();
+			dpProbed = true;
+			if (dpStatus == B_IO_ERROR) {
+				dcn_switch_off("the DP probe lost the registers");
+				break;
+			}
+			if (dpStatus != B_OK || dpStarted
+				|| !dcn_setting("dcn_dp_modeset", false))
+				continue;
+			dpStarted = true;
+			if (!dcn_marker_arm("dp-head"))
+				break;
+			dpStatus = ops->dp_start(id);
+			dcn_marker_clear();
+			DCNLOG("connector %" B_PRIu32 ": DP head %s\n", id,
+				strerror(dpStatus));
+			if (dpStatus != B_OK && dpStatus != B_DEV_NOT_READY && dpStatus != B_NOT_SUPPORTED
+				&& dpStatus != B_BUSY && dpStatus != B_NOT_ALLOWED)
+				dcn_switch_off("the DP head did not start");
+			// SPDX-SnippetEnd
 			continue;
 		}
 		if (type != VIDEO_CONNECTOR_HDMIA && type != VIDEO_CONNECTOR_HDMIB
@@ -913,6 +964,18 @@ dcn_probe_locked()
 	if (sOutputCount > 0 && dcn_setting("multi_screen", false)
 		&& !dcn_is_off())
 		dcn_output_poll_start();
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	if (dpFound != 0 && !dcn_is_off() && ops->dp_watch_start != NULL
+		&& dcn_setting("dcn_dp_aux", false)
+		&& dcn_setting("dcn_dp_hpd_watch", false))
+		ops->dp_watch_start();
+	// A DP probe after the HDMI start replaced its settle-head marker, and
+	// a DP head needs one of its own: arm it again.
+	if (dpProbed && (started || dpStarted) && !dcn_is_off())
+		dcn_settle_start();
+	// SPDX-SnippetEnd
 	if (found == 0 && dpFound == 0)
 		DCNLOG("no HDMI, DVI or DP connector in the VBIOS\n");
 	else if (found == 0)

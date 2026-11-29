@@ -1,0 +1,162 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * SPDX-FileCopyrightText: 2026 R5OS Contributors
+ * SPDX-FileCopyrightText: 2019 Advanced Micro Devices, Inc.
+ *   (the register offsets, strides and fields below are taken from AMD's
+ *   MIT-licensed headers named here; their permission notice is
+ *   LICENSES/MIT.txt)
+ *
+ * DCN 2.1 DisplayPort registers (docs/DISPLAY-DCN.md, "DisplayPort over
+ * USB-C"). Offsets and fields are facts read from Linux v6.12 (MIT, AMD):
+ *   include/asic_reg/dcn/dcn_2_1_0_offset.h, dcn_2_1_0_sh_mask.h
+ *   include/asic_reg/dpcs/dpcs_2_1_0_offset.h, dpcs_2_1_0_sh_mask.h
+ * All BASE_IDX 2 (use DCN21_BYTES), except the DP DTO, BASE_IDX 1
+ * (DCN21_SEG1_BYTES).
+ */
+#ifndef DCN21_DP_REGS_H
+#define DCN21_DP_REGS_H
+
+
+// DP_AUXn_*: AUX0 at these offsets, stride 0x1c (DP_AUX1_AUX_CONTROL 0x1f6c).
+#define DCN21_AUX_COUNT					5u
+#define DCN21_AUX_STRIDE				0x1cu
+#define DCN21_AUX_CONTROL				0x1f50u
+#define DCN21_AUX_SW_CONTROL			0x1f51u
+#define DCN21_AUX_ARB_CONTROL			0x1f52u
+#define DCN21_AUX_INTERRUPT_CONTROL		0x1f53u
+#define DCN21_AUX_SW_STATUS				0x1f54u
+#define DCN21_AUX_SW_DATA				0x1f56u
+#define DCN21_AUX_DPHY_TX_CONTROL		0x1f59u
+#define DCN21_AUX_DPHY_RX_CONTROL0		0x1f5au
+#define DCN21_AUX_DPHY_RX_CONTROL1		0x1f5bu
+// AUX_CONTROL
+#define DCN21_AUX_EN					(1u << 0)
+#define DCN21_AUX_RESET					(1u << 4)
+#define DCN21_AUX_RESET_DONE			(1u << 5)
+#define DCN21_AUX_LS_READ_EN			(1u << 8)
+#define DCN21_AUX_HPD_SEL_SHIFT			20
+#define DCN21_AUX_HPD_SEL_MASK			0x00700000u
+// AUX_SW_CONTROL
+#define DCN21_AUX_SW_GO					(1u << 0)
+#define DCN21_AUX_SW_START_DELAY_MASK	0x000000f0u
+#define DCN21_AUX_SW_WR_BYTES_SHIFT		16
+#define DCN21_AUX_SW_WR_BYTES_MASK		0x001f0000u
+// AUX_ARB_CONTROL
+#define DCN21_AUX_REG_RW_CNTL_STATUS_SHIFT 2
+#define DCN21_AUX_REG_RW_CNTL_STATUS_MASK 0x0000000cu
+#define DCN21_AUX_SW_USE_AUX_REG_REQ	(1u << 16)
+#define DCN21_AUX_SW_DONE_USING_AUX_REG	(1u << 17)
+// AUX_INTERRUPT_CONTROL
+#define DCN21_AUX_SW_DONE_ACK			(1u << 1)
+// AUX_SW_STATUS
+#define DCN21_AUX_SW_DONE				(1u << 0)
+#define DCN21_AUX_SW_RX_TIMEOUT_STATE_MASK 0x00000070u
+#define DCN21_AUX_SW_RX_TIMEOUT			(1u << 7)
+#define DCN21_AUX_SW_HPD_DISCON			(1u << 9)
+#define DCN21_AUX_SW_RX_INVALID_STOP	(1u << 14)
+#define DCN21_AUX_SW_RX_RECV_NO_DET		(1u << 20)
+#define DCN21_AUX_SW_RX_RECV_INVALID_H	(1u << 22)
+#define DCN21_AUX_SW_RX_RECV_INVALID_L	(1u << 23)
+#define DCN21_AUX_SW_REPLY_BYTE_COUNT_SHIFT 24
+#define DCN21_AUX_SW_REPLY_BYTE_COUNT_MASK 0x1f000000u
+// AUX_SW_DATA
+#define DCN21_AUX_SW_DATA_RW			(1u << 0)
+#define DCN21_AUX_SW_DATA_SHIFT			8
+#define DCN21_AUX_SW_DATA_MASK			0x0000ff00u
+#define DCN21_AUX_SW_INDEX_MASK			0x001f0000u
+#define DCN21_AUX_SW_AUTOINCREMENT_DISABLE (1u << 31)
+// AUX_DPHY_RX_CONTROL0 / 1
+#define DCN21_AUX_RX_RECEIVE_WINDOW_MASK 0x00000700u
+#define DCN21_AUX_RX_TIMEOUT_LEN_SHIFT	8
+#define DCN21_AUX_RX_TIMEOUT_LEN_MASK	0x00007f00u
+#define DCN21_AUX_RX_TIMEOUT_LEN_MUL_SHIFT 15
+#define DCN21_AUX_RX_TIMEOUT_LEN_MUL_MASK 0x00018000u
+
+// DC_GPIO_DDCn_MASK AUX_PADn_MODE is DCN21_DDC_AUX_PAD_MODE (dcn21_regs.h).
+// DC_GPIO_AUX_CTRL_5 DDC_PADn_I2CMODE: bit 11 + n for DDC n (1..6).
+#define DCN21_GPIO_AUX_CTRL_5			0x291du
+#define DCN21_DDC_PAD_I2CMODE(n)		(1u << (11u + (n)))
+
+// DPn_* (one DP block per DIG): DP0 at these offsets, stride 0x100.
+#define DCN21_DP_STRIDE					0x100u
+#define DCN21_DP_LINK_CNTL				0x2108u
+#define DCN21_DP_PIXEL_FORMAT			0x2109u
+#define DCN21_DP_MSA_COLORIMETRY		0x210au
+#define DCN21_DP_CONFIG					0x210bu
+#define DCN21_DP_VID_STREAM_CNTL		0x210cu
+#define DCN21_DP_STEER_FIFO				0x210du
+#define DCN21_DP_MSA_MISC				0x210eu
+#define DCN21_DP_DPHY_INTERNAL_CTRL		0x210fu
+#define DCN21_DP_VID_TIMING				0x2110u
+#define DCN21_DP_VID_N					0x2111u
+#define DCN21_DP_VID_M					0x2112u
+#define DCN21_DP_LINK_FRAMING_CNTL		0x2113u
+#define DCN21_DP_DPHY_CNTL				0x2117u
+#define DCN21_DP_DPHY_TRAINING_PATTERN_SEL 0x2118u
+#define DCN21_DP_DPHY_PRBS_CNTL			0x211du
+#define DCN21_DP_DPHY_SCRAM_CNTL		0x211eu
+#define DCN21_DP_SEC_FRAMING4			0x2130u
+#define DCN21_DP_MSA_TIMING_PARAM1		0x214cu
+#define DCN21_DP_MSA_TIMING_PARAM2		0x214du
+#define DCN21_DP_MSA_TIMING_PARAM3		0x214eu
+#define DCN21_DP_MSA_TIMING_PARAM4		0x214fu
+// Fields
+#define DCN21_DP_LINK_TRAINING_COMPLETE	(1u << 4)
+#define DCN21_DP_PIXEL_ENCODING_MASK	0x00000007u
+#define DCN21_DP_COMPONENT_DEPTH_SHIFT	24
+#define DCN21_DP_COMPONENT_DEPTH_MASK	0x07000000u
+#define DCN21_DP_MSA_MISC0_SHIFT		24
+#define DCN21_DP_MSA_MISC0_MASK			0xff000000u
+#define DCN21_DP_UDI_LANES_MASK			0x00000003u
+#define DCN21_DP_VID_STREAM_ENABLE		(1u << 0)
+#define DCN21_DP_VID_STREAM_DIS_DEFER_MASK 0x00000300u
+#define DCN21_DP_VID_STREAM_STATUS		(1u << 16)
+#define DCN21_DP_STEER_FIFO_RESET		(1u << 0)
+#define DCN21_DP_VID_M_N_GEN_EN			(1u << 8)
+#define DCN21_DP_VID_N_MUL_SHIFT		10
+#define DCN21_DP_VID_N_MUL_MASK			0x00000c00u
+#define DCN21_DP_VID_MN_MASK			0x00ffffffu
+#define DCN21_DP_IDLE_BS_INTERVAL_MASK	0x0003ffffu
+#define DCN21_DP_VBID_DISABLE			(1u << 24)
+#define DCN21_DP_VID_ENHANCED_FRAME_MODE (1u << 28)
+#define DCN21_DPHY_ATEST_SEL_LANES_MASK	0x0000000fu
+#define DCN21_DPHY_BYPASS				(1u << 16)
+#define DCN21_DPHY_TRAINING_PATTERN_SEL_MASK 0x00000003u
+#define DCN21_DPHY_PRBS_EN				(1u << 0)
+#define DCN21_DPHY_SCRAMBLER_ADVANCE	(1u << 4)
+#define DCN21_DPHY_SCRAMBLER_BS_COUNT_SHIFT 8
+#define DCN21_DPHY_SCRAMBLER_BS_COUNT_MASK 0x0003ff00u
+#define DCN21_DP_SST_SDP_SPLITTING		(1u << 0)
+
+// DIGn_DIG_FE_CNTL DIG_START, DIGn_DIG_BE_CNTL DIG_HPD_SELECT.
+#define DCN21_DIG_START					(1u << 10)
+#define DCN21_DIG_HPD_SELECT_SHIFT		28
+#define DCN21_DIG_HPD_SELECT_MASK		0x70000000u
+#define DCN21_DIG_MODE_DP				0u	// dcn10_link_encoder_setup()
+
+// RDPCSTXn_RDPCSTX_PHY_CNTL6 (dpcs_2_1_0_offset.h, BASE_IDX 2), stride 0xd8.
+#define DCN21_RDPCSTX_PHY_CNTL6(n)		(0x2946u + 0xd8u * (n))
+#define DCN21_RDPCS_PHY_DPALT_DP4		(1u << 16)
+#define DCN21_RDPCS_PHY_DPALT_DISABLE	(1u << 17)
+#define DCN21_RDPCS_PHY_DPALT_DISABLE_ACK (1u << 18)
+#define DCN21_RDPCS_PHY_DP_REF_CLK_EN	(1u << 19)
+
+// HPDn: HPD0 at these offsets, stride 8 (DCN21_HPD_STRIDE).
+#define DCN21_HPD0_INT_CONTROL			0x1f15u
+#define DCN21_HPD0_TOGGLE_FILT_CNTL		0x1f18u
+#define DCN21_HPD_INT_STATUS_BIT		(1u << 0)
+#define DCN21_HPD_RX_INT_STATUS			(1u << 8)
+#define DCN21_HPD_INT_ACK				(1u << 0)
+#define DCN21_HPD_RX_INT_ACK			(1u << 20)
+#define DCN21_HPD_CONNECT_INT_DELAY_MASK 0x000000ffu
+#define DCN21_HPD_DISCONNECT_INT_DELAY_SHIFT 20
+#define DCN21_HPD_DISCONNECT_INT_DELAY_MASK 0x0ff00000u
+
+// DCCG DP DTO, BASE_IDX 1: OTGn_PIXEL_RATE_CNTL 0x0080, DP_DTOn_PHASE
+// 0x0081, DP_DTOn_MODULO 0x0082, stride 4 (DP_DTO1_PHASE 0x0085).
+#define DCN21_DP_DTO_PHASE(n)			(0x0081u + 4u * (n))
+#define DCN21_DP_DTO_MODULO(n)			(0x0082u + 4u * (n))
+#define DCN21_DP_DTO_ENABLE				(1u << 4)	// OTG_PIXEL_RATE_CNTL
+
+
+#endif	// DCN21_DP_REGS_H

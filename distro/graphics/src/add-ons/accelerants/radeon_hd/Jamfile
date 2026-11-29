@@ -27,6 +27,8 @@ Addon radeon_hd.accelerant :
 	mode.cpp
 	pll.cpp
 	dcn_display.cpp
+	dcn21_aux.cpp
+	dcn21_dp.cpp
 	dcn21_head.cpp
 	dcn21_hotplug.cpp
 	dcn21_paths.cpp
