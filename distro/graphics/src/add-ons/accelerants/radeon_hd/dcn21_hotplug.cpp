@@ -174,6 +174,60 @@ dcn21_ddc_read_edid(uint32 padMask, edid1_info* edid)
 }
 
 
+// Round 9 (D14): Linux v6.12 link_dpms.c enable_link_hdmi() ->
+// write_scdc_data(): the SCDC TMDS_CONFIG register (sink 0x54, offset 0x20)
+// gets 0x00 below 340 MHz (no scrambling, TMDS bit clock ratio 1/10); the
+// trace does it over DDC2 after the transmitter, then reads back. Haiku's
+// i2c layer has no write-only transfer, so this is the write [0x20, 0x00]
+// followed by a repeated-start read of one byte (offset 0x21, the
+// Scrambler_Status). A sink without SCDC (HDMI 1.4) does not acknowledge;
+// that is not an error.
+status_t
+dcn21_scdc_write_tmds_config(int32 ddcPad, uint8 value, uint8* _status)
+{
+	if (ddcPad < 0
+		|| (uint32)ddcPad >= sizeof(kDdcPads) / sizeof(kDdcPads[0]))
+		return B_BAD_VALUE;
+	uint32 padMask = kDdcPads[ddcPad].mask;
+	dcn21_ddc_bus bus;
+	bus.mask = padMask;
+	bus.a = padMask + 1;
+	bus.en = padMask + 2;
+	bus.y = padMask + 3;
+
+	uint32 savedMask = dcn21_read(bus.mask);
+	uint32 savedA = dcn21_read(bus.a);
+	uint32 savedEn = dcn21_read(bus.en);
+	if (dcn21_all_ones(savedMask) || dcn21_all_ones(savedA)
+		|| dcn21_all_ones(savedEn) || dcn21_all_ones(dcn21_read(bus.y)))
+		return B_IO_ERROR;
+	// The same pad hand-over as dcn21_ddc_read_edid().
+	dcn21_write(bus.en, savedEn & ~(DCN21_DDC_CLK | DCN21_DDC_DATA));
+	dcn21_write(bus.a, savedA & ~(DCN21_DDC_CLK | DCN21_DDC_DATA));
+	dcn21_write(bus.mask, (savedMask & ~DCN21_DDC_AUX_PAD_MODE)
+		| DCN21_DDC_CLK | DCN21_DDC_DATA);
+	dcn21_read(bus.mask);
+
+	i2c_bus i2c;
+	ddc2_init_timing(&i2c);
+	i2c.cookie = &bus;
+	i2c.set_signals = &dcn21_ddc_set;
+	i2c.get_signals = &dcn21_ddc_get;
+	const uint8 write[2] = { 0x20, value };
+	uint8 status = 0;
+	status_t result = i2c_send_receive_callback(&i2c, 0x54, write,
+		sizeof(write), &status, 1);
+
+	dcn21_write(bus.en, savedEn);
+	dcn21_write(bus.a, savedA);
+	dcn21_write(bus.mask, savedMask);
+	dcn21_read(bus.mask);
+	if (_status != NULL)
+		*_status = status;
+	return result;
+}
+
+
 static status_t
 dcn21_probe_connector(uint32 id, bool hasI2c, uint8 i2cId, bool hasHpd,
 	uint8 hpdPin, dcn_connector_state* state, edid1_info* edid)

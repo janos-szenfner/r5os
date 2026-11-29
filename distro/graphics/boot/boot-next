@@ -531,76 +531,76 @@ if [ "$1" = dcndmub ] || { [ -z "$1" ] && [ -f "$file" ] \
 	exit 0
 fi
 
-# Display round 8 stick plan (docs/DISPLAY-DCN.md, round 8):
+# Display round 9 stick plan (docs/DISPLAY-DCN.md, round 9):
 # Boot 0 runs with defaults (no settings file): DMU open, step 1 only.
-# "boot-next dcn8" saves boot 0 and then runs 3 opt-in boots:
-#   boot 1: step 2 DVI DPG picture on the HDMI PHY's own PLL
-#   boot 2: step 2+3 real HDMI AVI + VRAM plane
-#   boot 3: DMUB start alone (dcn_dmub_hw_init true), no modeset
-# Then the settings file is removed. Saved in ~/dcn8/boot<n>.txt, with
-# the step log of the start before (radeon_hd_dcn_steps, in the syslog).
-if [ "$1" = dcn8 ] || { [ -z "$1" ] && [ -f "$file" ] \
-		&& grep -q '^dcn_r8_boot' "$file"; }; then
-	d8=$home/dcn8
-	mkdir -p "$d8" "$(dirname "$file")"
-	if [ "$1" = dcn8 ]; then
+# "boot-next dcn9" saves boot 0 and then runs 3 opt-in boots:
+#   boot 1: step 2, HDMI signalling, VBIOS tables in the DMCUB (it starts
+#           by itself with dcn_hdmi_modeset), colour squares
+#   boot 2: steps 2+3, the trace's pipe-split plane, R5 test frame
+#   boot 3: step 2 with DVI signalling (dcn_hdmi_signal false), squares
+# Then the settings file is removed. Saved in ~/dcn9/boot<n>.txt.
+if [ "$1" = dcn9 ] || { [ -z "$1" ] && [ -f "$file" ] \
+		&& grep -q '^dcn_r9_boot' "$file"; }; then
+	d9=$home/dcn9
+	mkdir -p "$d9" "$(dirname "$file")"
+	if [ "$1" = dcn9 ]; then
 		cur=0
 		next=1
 	else
-		cur=$(sed -n 's/^dcn_r8_boot[[:space:]]*\([123]\).*/\1/p' \
+		cur=$(sed -n 's/^dcn_r9_boot[[:space:]]*\([123]\).*/\1/p' \
 			"$file" | head -n 1)
 		case $cur in
 		1) next=2 ;;
 		2) next=3 ;;
 		3) next=done ;;
 		*)
-			echo "FAIL dcn8: unknown boot '$cur' in $file"
+			echo "FAIL dcn9: unknown boot '$cur' in $file"
 			exit 1
 			;;
 		esac
 	fi
 	grep -E 'R5 dcn bisect|radeon_hd: dcn|CONFIG_MEMSIZE|last start step|GFX9 scratch|PSP first-pass|PSP green_sardine_dmcub|PSP DMUB' \
-		"${R5_SYSLOG:-/var/log/syslog}" > "$d8/boot$cur.txt" 2>/dev/null
-	echo "boot-next: saved $(wc -l < "$d8/boot$cur.txt") lines in" \
-		"$d8/boot$cur.txt"
+		"${R5_SYSLOG:-/var/log/syslog}" > "$d9/boot$cur.txt" 2>/dev/null
+	echo "boot-next: saved $(wc -l < "$d9/boot$cur.txt") lines in" \
+		"$d9/boot$cur.txt"
 	rm -f "$file"
 	label=
 	case $next in
 	1)
-		label="step-2 (DVI DPG modeset, HDMI PHY's own PLL)"
+		label="step-2 (HDMI, tables in the DMCUB, colour squares)"
 		{
 			echo "dcn_hdmi_modeset true"
-			echo "dcn_r8_boot 1"
+			echo "dcn_r9_boot 1"
 		} > "$file"
 		;;
 	2)
-		label="step-2+3 (real HDMI AVI + VRAM plane)"
+		label="step-2+3 (HDMI + the trace's pipe-split plane)"
 		{
 			echo "dcn_hdmi_modeset true"
-			echo "dcn_hdmi_signal true"
 			echo "dcn_hdmi_plane true"
-			echo "dcn_r8_boot 2"
+			echo "dcn_r9_boot 2"
 		} > "$file"
 		;;
 	3)
-		label="DMUB start alone (no modeset)"
+		label="step-2 with DVI signalling (fallback)"
 		{
-			echo "dcn_dmub_hw_init true"
-			echo "dcn_r8_boot 3"
+			echo "dcn_hdmi_modeset true"
+			echo "dcn_hdmi_signal false"
+			echo "dcn_r9_boot 3"
 		} > "$file"
 		;;
 	done)
 		if [ -f "$file" ]; then
-			echo "FAIL dcn8: $file is still there"
+			echo "FAIL dcn9: $file is still there"
 			exit 1
 		fi
 		;;
 	esac
-	echo "$next" > "$d8/next"
+	echo "$next" > "$d9/next"
 	if [ -n "$label" ]; then
-		echo "boot-next: next boot is dcn8 boot $next ($label)"
+		echo "boot-next: next boot is dcn9 boot $next ($label)"
 	else
-		echo "boot-next: dcn8 done, settings file removed"
+		echo "boot-next: dcn9 done, settings file removed"
 	fi
 	echo "boot-next: settings file $file"
 	if [ "${BOOT_NEXT_YES:-1}" = 0 ] || [ "$next" = done ]; then

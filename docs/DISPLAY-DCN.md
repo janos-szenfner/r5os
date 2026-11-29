@@ -423,6 +423,68 @@ The round 7 probes stay, all behind `dcn_bisect true`. The loader now reads the 
 
 The legacy reads of `generated/GPU-TRACE-AUDIT-GEMINI.md` F1, F2, F4, F5 (`bios.cpp` scratch write and `isposted` CRTC reads, `sensors.cpp`, the VGA ROM fallback) run at every start, also in round 7 boot 0, which worked, so they are not what blacked out the panel in step 2. They are fixed on the separate branch `radeon-no-legacy-regs`; this branch does not touch those files.
 
+## Round 9: HDMI got no picture (29 Nov 2026)
+
+Round 8 on the 5625U (`generated/hdmi-logs/round-8-boots-0-3.syslog`, stick = `68dc8928c7` + PR #4714): no crash, the panel stayed on, and every table returned "No error". OTG1 ran at 60 Hz, but the monitor got no signal in step 2 (DVI test pattern) or in steps 2+3 (HDMI + plane).
+
+### Linux and R5 side by side for HDMI-A-1
+
+| | Linux (mmiotrace) | R5 round 8 |
+|---|---|---|
+| OTG, DIG, PHY, PLL | OTG1, DIG1, PHY B, PHYPLL B | OTG1, DIG1, transmitter 1 (encoder `0x1e` enum 2), PLL combophy1 |
+| FE | `DIG1_DIG_FE_CNTL 0x1 -> 0x11 -> 0x111` | `0x111` |
+| BE before the transmitter | `0x30000 -> 0x30200` (HDMI mode, FE1) | mode set, FE1 set |
+| Transmitter | DMCUB (`DMCUB_INBOX1_WPTR 0xec0`) | AtomBIOS on the CPU, "No error" |
+| **BE after the transmitter** | **`0x10030000 -> 0x10030200`** (HPD select 1, FE1 again) | **`0x10020000` / `0x10030000`: FE_SOURCE_SELECT 0** |
+| `HDMI_CONTROL` | `0x10019` | `0x11` |
+| AVI | generic packet 0, `HDMI_GENERIC_PACKET_CONTROL0 0x3`, line 2 | `HDMI_INFOFRAME_CONTROL0` AVI bits (the audio frame register on DCN) |
+| `HDMI_GC`, `HDMI_DB_CONTROL` | `0x4`, DB_DISABLE | `0`, `0` |
+| `OTG1_PIXEL_RATE_CNTL` | never written from the host (the DMCUB table does it) | `0x0000c000`, the same value as before the start (boot 0); `0xc000` is `OTG1_DIO_FIFO_ERROR`, source 0. Not checked against Linux, which cannot be seen in a host trace |
+| SYMCLK/PHYSYMCLK, `PHY*_CLK_EN` | no host write in the trace (`dccg21` has no `enable_symclk_se`) | none |
+| HPD | `DIG_HPD_SELECT 1` (set by the transmitter table) | the same (`0x1xxxxxxx`) |
+
+### The causes in the source (all of them)
+
+Two independent reviews (this session's `generated/hdmi-handover/round-9-diff.md`, write by write, and the lead's `round-9-lead-review.md`, D1 to D16) agree. The monitor stayed in standby: no valid TMDS signal. The two causes that each keep it there:
+
+1. **The VBIOS tables ran in the wrong place (D2).** On DCN 2.1 Linux sends SetPixelClock, DIGxEncoderControl and DIG1TransmitterControl to the DMCUB (`command_table2.c` `*_dmcub()`, `dcn21_resource.c dmub_command_table = true`). The host trace has no write to a PHY, UNIPHY, SYMCLK or `OTG_PIXEL_RATE` register at all: the PLL, the PHY power and lanes and the pixel clock source are set inside the DMCUB. R5 ran the tables in the CPU interpreter; they returned "No error", `OTG1_PIXEL_RATE_CNTL` never changed and kept the DIO FIFO error (D4).
+2. **The back end lost its front end after the transmitter (D1).** Linux repairs it in `link_set_dpms_on()` ("This second call is needed to reconfigure the DIG as a workaround for the incorrect value being applied from transmitter control"): `link_enc->funcs->setup()`, then `dcn20_enable_stream()` → `setup_dio_stream_encoder()` → `connect_dig_be_to_fe()`. The trace ends with `0x10030000 -> 0x10030200`; R5 ended at `0x10020000`/`0x10030000`.
+
+### What changed (one commit, every difference)
+
+| Item | Change |
+|---|---|
+| D1 | `dig-reconnect` after the transmitter: DIG_MODE again, FE select again |
+| D2 | `dcn21_dmub_vbios()`: the three tables as DMUB commands (header type 128, sub type 0/1/2, payload 12/60/16, 64-byte ring slots, WPTR, wait for RPTR up to 100 ms as `dmub_srv_wait_for_idle()`); never on the CPU; step 2 refuses to start without DMUB |
+| D3 | `PHYPLL<n>_PIXCLK_ENABLE` required after SetPixelClock |
+| D4 | DIO FIFO error read, written back (write-one-to-clear attempt), read again two frames later, in the final check |
+| D5 | step 3 for the trace mode: the 802 trace writes replayed in order (pipe split HUBP1+HUBP2 onto OPP1, pipe power-up with the PG_STATUS waits, DML request/TTU/prefetch values, hubbub watermarks, DPPCLK, MPC/OCSC), only the surface address replaced; other modes: one pipe, powered up first |
+| D6 | transmitter `connobj_id 0`, as the trace |
+| D7 | HDMI signalling by default; `dcn_hdmi_signal false` is the DVI fallback |
+| D8 | `TMDS_CTL0 = 1` on our DIG |
+| D9 | our PLL powered down first (SET_PIXEL_CLOCK `pixclk 0`, `mode 0x0f`, `misc 0x01`, `crtc 0xff`), as Linux does for all five at init |
+| D10 | `OPTC_SEG1_SRC_SEL = 0xf` |
+| D11 | `HDMI_CONTROL 0x10019` (the SCRAMBLE/CLOCK_RATE masks were wrong), GC `AVMUTE_CONT`, DB_DISABLE, `AFMT_AUDIO_CLOCK_EN`, AVI as generic packet 0 with Linux's payload (PB1 `0x1e`, PB3 `0x80`, VIC 16, bars), generic slots 2–4 off |
+| D12 | `FMT_DYNAMIC_EXP 0x11` for HDMI |
+| D13 | `VSTARTUP 0xd`, `VUPDATE 0x11b0226`, `VREADY 0x16e` for the trace mode; `VTG1 0x4610000` and `VERTICAL_INTERRUPT2 0x1d` follow |
+| D14 | SCDC TMDS_CONFIG `0x00` over DDC after the transmitter (write + one-byte read; Haiku's i2c layer has no write-only transfer) |
+| D15 | DMUB waits for SCRATCH0 bits 0 and 1, then up to 100 ms for `PWAIT_MODE_STATUS` (logged, not required) |
+| D16 | `chain <stage>:` lines after init, SetPixelClock, the encoder, the transmitter, the reconnect, the plane and at head on: PHYPLL resync, `OTG_PIXEL_RATE_CNTL`, OTG status and frame, FE, BE, `DIG_BE_EN_CNTL`, `DIG_FIFO_STATUS`, `DIG_CLOCK_PATTERN`, `TMDS_CNTL`, `TMDS_CTL_BITS`, `UNIPHY<n>_LINK_CNTL`/`CHANNEL_XBAR`, DMUB RPTR/WPTR; then `chain ok` or `chain broken: <first link>` |
+
+Found by this session beyond D1 to D16:
+- `DIG_BE_EN_CNTL` (`DIG_ENABLE`, `DIG_SYMCLK_BE_ON`): the panel's DIG0 reads `0x101`, DIG1 `0x100` before the start; the host never writes it, so the DMCUB transmitter table must set `DIG_ENABLE`. It is part of the final check.
+- Linux sends **no** transmitter INIT for PHY 1 (the decoded commands show INIT/power commands only for the eDP's PHY 0); R5 sends none either.
+- `HDMI_GENERIC_PACKET_CONTROL0` is written whole (`0x3`), not read-modify-written, so a slot the firmware left on goes off.
+- The eDP-pipe writes, the DPPCLK fields of pipes 0/3, the interrupt enables and the debug index are left out of the plane replay on purpose (table above and `round-9-diff.md` section C).
+
+### Deliberate differences that stay
+
+- DPG colour squares instead of black (`DPG_CONTROL 0x41`) in step 2, as a visible test.
+- No HDMI audio (ACR, audio info frame, `AFMT_AUDIO_PACKET_CONTROL`); only the audio clock enable that Linux sets with the stream attributes.
+- `DIO_MEM_PWR_CTRL`, `DCCG_GATE_DISABLE_CNTL/2` (global, written 0 at Linux's init) are left as the firmware set them; not read back yet.
+- The plane values come from amdgpu's DML for this one mode; R5 has no DML, so other modes get the one-pipe path without DML values.
+- The DMUB command result field is not read; Linux waits only for idle too (`DM_DMUB_WAIT_TYPE_WAIT`).
+
 ## DP over USB-C, next
 
 The 5625U exposes two external DisplayPort outputs (`DP-1`, `DP-2`) over its USB-C ports in addition to `HDMI-A-1` (confirmed by Arch Linux live USB in Round 3). Step 1 (`dcn_display.cpp`) now logs external `VIDEO_CONNECTOR_DP` connectors with their VBIOS HPD and I2C/AUX records without touching AUX, link training, or modeset. Once HDMI works, DP over USB-C builds on the same DCN 2.1 pipes (HUBP → DPP → MPC → OPP → OPTC → DIG) and adds four DP-specific pieces (all MIT in Linux `v6.12` under `drivers/gpu/drm/amd/display/`):

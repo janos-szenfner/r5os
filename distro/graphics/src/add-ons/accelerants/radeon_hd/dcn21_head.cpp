@@ -178,6 +178,7 @@ struct dcn21_head {
 	uint32		dig;		// instance 0..4 = transmitter = PHY
 	uint32		pll;		// COMBOPHY PLL index = PHY (round 8)
 	int32		hpd;		// 0-based
+	int32		ddcPad;		// for SCDC (round 9), -1 unknown
 	uint8		encoderObject;
 	uint8		connectorObject;
 	dcn_timing	timing;
@@ -289,16 +290,99 @@ dcn21_wait_clear(uint32 offset, uint32 bit, bigtime_t timeout)
 }
 
 
+// Round 9 (docs/DISPLAY-DCN.md, "Round 9", D2): on DCN 2.1 Linux runs
+// SetPixelClock, DIGxEncoderControl and DIG1TransmitterControl in the DMCUB
+// (command_table2.c set_pixel_clock_dmcub(), encoder_control_dmcub(),
+// transmitter_control_dmcub(); dcn21_resource.c dmub_command_table true).
+// The host trace of the 5625U has no PHY, UNIPHY, SYMCLK or PIXEL_RATE write:
+// the tables do all of that inside the DMCUB. Round 8 ran them in the CPU
+// interpreter: "No error", but no TMDS link and DIO FIFO error 3. So the
+// tables run only through the DMCUB now; without it step 2 does not start.
+//
+// The inbox is the ring dcn21_dmub_hw_init() set up (REGION4, 8 KiB),
+// 64-byte commands (dmub_cmd.h DMUB_RB_CMD_SIZE), header type 128
+// (DMUB_CMD__VBIOS), sub type 0/1/2, payload_bytes = sizeof(command) -
+// header: 12, 60 and 16 (the transmitter union includes the 60-byte v1.7).
+static uint8* sDmubInbox = NULL;
+static uint32 sDmubInboxBytes = 0;
+static uint32 sDmubWptr = 0;
+static bool sDmubReady = false;
+
+static const uint32 kDmubCmdBytes = 64;
+static const uint8 kDmubCmdVbios = 128;
+static const uint8 kDmubVbiosDigxEncoderControl = 0;
+static const uint8 kDmubVbiosTransmitterControl = 1;
+static const uint8 kDmubVbiosSetPixelClock = 2;
+static const bigtime_t kDmubIdleTimeout = 100000;
+	// dc_dmub_srv_wait_idle() -> dmub_srv_wait_for_idle(dmub, 100000)
+
+
+static status_t
+dcn21_dmub_vbios(uint8 subType, uint8 payloadBytes, const void* payload,
+	size_t bytes)
+{
+	if (!sDmubReady || sDmubInbox == NULL || bytes > kDmubCmdBytes - 4)
+		return B_NOT_INITIALIZED;
+	uint32 cmd[kDmubCmdBytes / 4];
+	memset(cmd, 0, sizeof(cmd));
+	// dmub_cmd_header: type 8, sub_type 8, ret_status 1, multi_cmd_pending
+	// 1, reserved 6, payload_bytes 6, reserved 2.
+	cmd[0] = kDmubCmdVbios | ((uint32)subType << 8)
+		| ((uint32)(payloadBytes & 0x3f) << 24);
+	memcpy(&cmd[1], payload, bytes);
+
+	uint32 rptr = dcn21_read(DCN21_DMCUB_INBOX1_RPTR);
+	if (rptr == 0xffffffff) {
+		sAccessLost = true;
+		return B_IO_ERROR;
+	}
+	if ((sDmubWptr + kDmubCmdBytes) % sDmubInboxBytes == rptr)
+		return B_BUSY;
+	// dmub_rb_push_front(), then dmub_rb_flush_pending(): read every dword
+	// back so the write-combined VRAM stores are out before the WPTR write.
+	volatile uint32* dst = (volatile uint32*)(sDmubInbox + sDmubWptr);
+	for (uint32 i = 0; i < kDmubCmdBytes / 4; i++)
+		dst[i] = cmd[i];
+	for (uint32 i = 0; i < kDmubCmdBytes / 4; i++)
+		(void)dst[i];
+	__sync_synchronize();
+	sDmubWptr = (sDmubWptr + kDmubCmdBytes) % sDmubInboxBytes;
+	dcn21_write(DCN21_DMCUB_INBOX1_WPTR, sDmubWptr);
+
+	bigtime_t end = system_time() + kDmubIdleTimeout;
+	do {
+		rptr = dcn21_read(DCN21_DMCUB_INBOX1_RPTR);
+		if (rptr == sDmubWptr)
+			return B_OK;
+		if (rptr == 0xffffffff) {
+			sAccessLost = true;
+			return B_IO_ERROR;
+		}
+		spin(10);
+	} while (system_time() < end);
+	HEADLOG("dmub vbios sub %u: rptr 0x%" B_PRIx32 " wptr 0x%" B_PRIx32
+		" after 100 ms\n", subType, rptr, sDmubWptr);
+	return B_TIMED_OUT;
+}
+
+
 static status_t
 dcn21_run_table(int index, const void* params, size_t bytes)
 {
-	// The tables may use the rest of their ps_allocation block, so they get
-	// a larger zeroed block. atom_execute_table() stops a table that loops
-	// for more than ATOM_OP_JMP_TIMEOUT (5) seconds.
-	uint32 block[16];
-	memset(block, 0, sizeof(block));
-	memcpy(block, params, bytes);
-	return atom_execute_table(gAtomContext, index, block);
+	status_t status;
+	if (index == kTableSetPixelClock)
+		status = dcn21_dmub_vbios(kDmubVbiosSetPixelClock, 16, params, bytes);
+	else if (index == kTableDigEncoderControl) {
+		status = dcn21_dmub_vbios(kDmubVbiosDigxEncoderControl, 12, params,
+			bytes);
+	} else if (index == kTableTransmitterControl) {
+		status = dcn21_dmub_vbios(kDmubVbiosTransmitterControl, 60, params,
+			bytes);
+	} else
+		status = B_BAD_VALUE;
+	HEADLOG("dmub vbios table %d (%zu bytes): %s, wptr 0x%" B_PRIx32 "\n",
+		index, bytes, strerror(status), sDmubWptr);
+	return status;
 }
 
 
@@ -350,11 +434,11 @@ dcn21_head_off(const dcn21_head& head)
 		memset(&tx, 0, sizeof(tx));
 		tx.phyid = (uint8)head.dig;
 		tx.action = kAtomTransmitterDisable;
-		tx.digmode = kAtomDigModeV6Dvi;
+		tx.digmode = head.hdmiSignal ? kAtomDigModeV6Hdmi : kAtomDigModeV6Dvi;
 		tx.lanenum = 4;
 		tx.symclk_10khz = head.timing.pixelKHz / 10;
 		tx.hpdsel = (uint8)(head.hpd + 1);
-		tx.connobj_id = head.connectorObject;
+		tx.connobj_id = 0;	// as the enable (round 9, D6)
 		status_t status = dcn21_run_table(kTableTransmitterControl, &tx,
 			sizeof(tx));
 		HEADLOG("transmitter %" B_PRIu32 " off: %s\n", head.dig,
@@ -386,6 +470,7 @@ dcn21_head_off(const dcn21_head& head)
 		clock.pll_id = (uint8)(kAtomComboPhyPll0 + head.pll);
 		clock.crtc_id = kAtomCrtcInvalid;
 		clock.miscinfo = kPixelClockForceProgPpll;
+		clock.encoder_mode = 0x0f;	// as the init power-down (round 9, D9)
 		status_t status = dcn21_run_table(kTableSetPixelClock, &clock,
 			sizeof(clock));
 		HEADLOG("pll combophy%" B_PRIu32 " off: %s\n", head.pll,
@@ -400,7 +485,7 @@ dcn21_head_off(const dcn21_head& head)
 // clamping CLAMPING_FULL_RANGE (0, the value a new stream has); then
 // opp1_set_dyn_expansion() for a DVI signal (only the reset).
 static void
-dcn21_program_fmt(uint32 opp)
+dcn21_program_fmt(uint32 opp, bool hdmi)
 {
 	// opp1_set_truncation(): TRUNCATE_ENABLED 0.
 	dcn21_update(DCN21_FMT_BIT_DEPTH_CONTROL + opp, DCN21_FMT_TRUNCATE_EN
@@ -434,9 +519,16 @@ dcn21_program_fmt(uint32 opp)
 	dcn21_update(DCN21_FMT_CONTROL + opp, DCN21_FMT_PIXEL_ENCODING_MASK
 		| DCN21_FMT_SUBSAMPLING_MODE_MASK | DCN21_FMT_CBCR_BIT_REDUCTION_BYPASS,
 		0);
-	// opp1_set_dyn_expansion(): reset; DVI is not in the list that enables it.
+	// opp1_set_dyn_expansion(): reset, then for HDMI (and DP) at 8 bpc
+	// EN 1 and MODE 1; DVI is not in the list that enables it. Round 9
+	// (D12): the trace writes 0x0 then 0x11 for HDMI-A-1.
 	dcn21_update(DCN21_FMT_DYNAMIC_EXP_CNTL + opp,
 		DCN21_FMT_DYNAMIC_EXP_EN | DCN21_FMT_DYNAMIC_EXP_MODE, 0);
+	if (hdmi) {
+		dcn21_update(DCN21_FMT_DYNAMIC_EXP_CNTL + opp,
+			DCN21_FMT_DYNAMIC_EXP_EN | DCN21_FMT_DYNAMIC_EXP_MODE,
+			DCN21_FMT_DYNAMIC_EXP_EN | DCN21_FMT_DYNAMIC_EXP_MODE);
+	}
 }
 
 
@@ -458,6 +550,89 @@ dcn21_drr_and_static_screen(uint32 otgIndex)
 		| DCN21_OTG_TRIGA_CLEAR);
 	dcn21_write(DCN21_OTG_STATIC_SCREEN_CONTROL + otg,
 		2u << DCN21_OTG_STATIC_SCREEN_FRAME_COUNT_SHIFT);
+}
+
+
+// Round 9: the one mode amdgpu programmed in the 5625U trace (HDMI-A-1,
+// L22i-30): 1920x1080, 2200x1125, 148.5 MHz. Values taken from that trace
+// (DML results) are only used for it.
+static bool
+dcn21_is_trace_mode(const dcn_timing& t)
+{
+	return t.pixelKHz == 148500 && t.hActive == 1920 && t.vActive == 1080
+		&& t.hTotal == 2200 && t.vTotal == 1125;
+}
+
+
+// Round 9 (D16, D3, D4): read back every link of the chain from the PLL to
+// the pins after each step, so a dark monitor names the link that does not
+// run. Reads only. In the trace, after the DMCUB table, PHYPLLB reads 0x101
+// (PIXCLK_ENABLE, RESYNC_ENABLE); the panel's DIG0 reads BE_EN 0x101
+// (DIG_ENABLE, SYMCLK_BE_ON); OTG_PIXEL_RATE_CNTL has no DIO FIFO error.
+static void
+dcn21_log_chain(const dcn21_head& head, const char* stage)
+{
+	uint32 dig = head.dig * DCN21_DIG_STRIDE;
+	uint32 otg = head.otg * DCN21_OTG_STRIDE;
+	HEADLOG("chain %s: pll%" B_PRIu32 " resync 0x%08" B_PRIx32 " otg%" B_PRIu32
+		" rate 0x%08" B_PRIx32 " status 0x%08" B_PRIx32 " frame %" B_PRIu32
+		" dig%" B_PRIu32 " fe 0x%08" B_PRIx32 " be 0x%08" B_PRIx32 " be_en 0x%08"
+		B_PRIx32 " fifo 0x%08" B_PRIx32 " clkpat 0x%08" B_PRIx32 " tmds 0x%08"
+		B_PRIx32 " ctl 0x%08" B_PRIx32 " uniphy%" B_PRIu32 " link 0x%08" B_PRIx32
+		" xbar 0x%08" B_PRIx32 " dmub r 0x%" B_PRIx32 " w 0x%" B_PRIx32 "\n",
+		stage, head.pll,
+		dcn21_read_seg1(DCN21_PHYPLL_PIXCLK_RESYNC_CNTL(head.pll)), head.otg,
+		dcn21_read_seg1(DCN21_OTG_PIXEL_RATE_CNTL + head.otg * 4),
+		dcn21_read(DCN21_OTG_STATUS + otg),
+		dcn21_read(DCN21_OTG_STATUS_FRAME_COUNT + otg)
+			& DCN21_OTG_FRAME_COUNT_MASK,
+		head.dig, dcn21_read(DCN21_DIG_FE_CNTL + dig),
+		dcn21_read(DCN21_DIG_BE_CNTL + dig),
+		dcn21_read(DCN21_DIG_BE_EN_CNTL + dig),
+		dcn21_read(DCN21_DIG_FIFO_STATUS + dig),
+		dcn21_read(DCN21_DIG_CLOCK_PATTERN + dig),
+		dcn21_read(DCN21_TMDS_CNTL + dig), dcn21_read(DCN21_TMDS_CTL_BITS + dig),
+		head.dig, dcn21_read(DCN21_UNIPHY_LINK_CNTL(head.dig)),
+		dcn21_read(DCN21_UNIPHY_CHANNEL_XBAR(head.dig)),
+		dcn21_read(DCN21_DMCUB_INBOX1_RPTR), sDmubWptr);
+}
+
+
+// The check before "head on": every link Linux has running at this point.
+// Returns the first broken link, or NULL.
+static const char*
+dcn21_check_chain(const dcn21_head& head)
+{
+	uint32 dig = head.dig * DCN21_DIG_STRIDE;
+	uint32 resync = dcn21_read_seg1(DCN21_PHYPLL_PIXCLK_RESYNC_CNTL(head.pll));
+	if ((resync & DCN21_PHYPLL_PIXCLK_ENABLE) == 0)
+		return "PHYPLL PIXCLK_ENABLE is 0 (no pixel clock to the PHY)";
+	uint32 be = dcn21_read(DCN21_DIG_BE_CNTL + dig);
+	if (((be & DCN21_DIG_FE_SOURCE_SELECT_MASK)
+			>> DCN21_DIG_FE_SOURCE_SELECT_SHIFT) != (1u << head.dig))
+		return "DIG_BE_CNTL has no front end";
+	uint32 beEn = dcn21_read(DCN21_DIG_BE_EN_CNTL + dig);
+	if ((beEn & DCN21_DIG_ENABLE) == 0)
+		return "DIG_BE_EN_CNTL DIG_ENABLE is 0";
+	if ((beEn & DCN21_DIG_SYMCLK_BE_ON) == 0)
+		return "DIG_BE_EN_CNTL DIG_SYMCLK_BE_ON is 0 (no symbol clock)";
+	// D4: the DIO FIFO error of round 8. Write the error bits back (they
+	// clear if they are write-one-to-clear; a read-only field ignores it),
+	// wait two frames, read again.
+	uint32 rate = DCN21_OTG_PIXEL_RATE_CNTL + head.otg * 4;
+	uint32 before = dcn21_read_seg1(rate);
+	if ((before & DCN21_OTG_DIO_FIFO_ERROR_MASK) != 0) {
+		dcn21_update_seg1(rate, DCN21_OTG_DIO_FIFO_ERROR_MASK,
+			DCN21_OTG_DIO_FIFO_ERROR_MASK);
+		snooze(40000);
+		uint32 after = dcn21_read_seg1(rate);
+		HEADLOG("otg%" B_PRIu32 " dio fifo error 0x%08" B_PRIx32 " -> 0x%08"
+			B_PRIx32 " after a clear and two frames\n", head.otg, before,
+			after);
+		if ((after & DCN21_OTG_DIO_FIFO_ERROR_MASK) != 0)
+			return "OTG_PIXEL_RATE_CNTL DIO FIFO error stays set";
+	}
+	return NULL;
 }
 
 
@@ -515,6 +690,17 @@ dcn21_enable_stream_timing(dcn21_head& head)
 	// round 8: the trace writes PHYPLLB_PIXCLK_RESYNC_CNTL for HDMI-A-1).
 	dcn21_update_seg1(DCN21_PHYPLL_PIXCLK_RESYNC_CNTL(head.pll),
 		DCN21_PHYPLL_DCCG_DEEP_COLOR_CNTL_MASK, 0);
+	// Round 9 (D3): the trace reads 0x101 here (PIXCLK_ENABLE and
+	// RESYNC_ENABLE, set by the DMCUB table). Without PIXCLK_ENABLE the PHY
+	// gets no pixel clock and the monitor sees no TMDS clock.
+	dcn21_log_chain(head, "after setpixelclock");
+	uint32 resync = dcn21_read_seg1(DCN21_PHYPLL_PIXCLK_RESYNC_CNTL(head.pll));
+	if ((resync & DCN21_PHYPLL_PIXCLK_ENABLE) == 0) {
+		HEADLOG("pll combophy%" B_PRIu32 " resync 0x%08" B_PRIx32
+			": PIXCLK_ENABLE 0 after setpixelclock, stopping\n", head.pll,
+			resync);
+		return B_ERROR;
+	}
 
 	dcn_step("otg-timing");	// round 8
 	// optc1_program_timing().
@@ -547,10 +733,21 @@ dcn21_enable_stream_timing(dcn21_head& head)
 	uint32 vstartup = t.vTotal - t.vActive - 1;
 	if (vstartup > DCN21_OTG_VSTARTUP_MASK)
 		vstartup = DCN21_OTG_VSTARTUP_MASK;
+	uint32 vupdate = 1u << DCN21_OTG_VUPDATE_WIDTH_SHIFT;
+	uint32 vready = 1;
+	// Round 9 (D13): for the mode of the trace (1920x1080@60, 2200x1125,
+	// 148.5 MHz) amdgpu's DML gives VSTARTUP 0xd, VUPDATE 0x11b0226 and
+	// VREADY 0x16e (OTG1, 72.5586 s). With VSTARTUP 13 the formulas below
+	// give the trace's VTG1_CONTROL 0x4610000 and VERTICAL_INTERRUPT2 0x1d.
+	// Other modes keep the plane-less values (no DML in R5).
+	if (dcn21_is_trace_mode(t)) {
+		vstartup = 0xd;
+		vupdate = 0x011b0226;
+		vready = 0x16e;
+	}
 	dcn21_write(DCN21_OTG_VSTARTUP_PARAM + otg, vstartup);
-	dcn21_write(DCN21_OTG_VUPDATE_PARAM + otg,
-		1u << DCN21_OTG_VUPDATE_WIDTH_SHIFT);
-	dcn21_write(DCN21_OTG_VREADY_PARAM + otg, 1);
+	dcn21_write(DCN21_OTG_VUPDATE_PARAM + otg, vupdate);
+	dcn21_write(DCN21_OTG_VREADY_PARAM + otg, vready);
 	// optc1_set_vtg_params(program_fp2 true).
 	uint32 vInit = t.vTotal - t.vFrontPorch;
 	int32 lineStart = (int32)(vInit - t.vActive) - (int32)vstartup + 1;
@@ -586,9 +783,12 @@ dcn21_enable_stream_timing(dcn21_head& head)
 
 	dcn_step("otg-enable");	// round 8
 	// optc2_enable_crtc().
+	// Round 9 (D10): SEG1_SRC_SEL 0xf (no second segment), as the trace's
+	// ODM1_OPTC_DATA_SOURCE_SELECT 0xf100 (optc2_enable_crtc()).
 	dcn21_update(DCN21_OPTC_DATA_SOURCE_SELECT + odm,
-		DCN21_OPTC_SEG0_SRC_SEL_MASK | DCN21_OPTC_NUM_OF_INPUT_SEGMENT,
-		o << DCN21_OPTC_SEG0_SRC_SEL_SHIFT);
+		DCN21_OPTC_SEG0_SRC_SEL_MASK | DCN21_OPTC_SEG1_SRC_SEL_MASK
+			| DCN21_OPTC_NUM_OF_INPUT_SEGMENT,
+		(o << DCN21_OPTC_SEG0_SRC_SEL_SHIFT) | DCN21_OPTC_SEG1_SRC_SEL_MASK);
 	dcn21_update(DCN21_VTG_CONTROL + o, DCN21_VTG_ENABLE, DCN21_VTG_ENABLE);
 	dcn21_update(DCN21_OTG_CONTROL + otg, DCN21_OTG_DISABLE_POINT_MASK
 		| DCN21_OTG_MASTER_EN, (3u << DCN21_OTG_DISABLE_POINT_SHIFT)
@@ -669,28 +869,53 @@ dcn21_program_hdmi_signal(const dcn21_head& head)
 
 	// HDMI_CONTROL: packet gen v1, keepout mode, 8 bpc (deep color off),
 	// optional HDMI 2.0 TMDS scrambling (>340 MHz or dcn_hdmi_scrambling).
-	uint32 hdmiCntl = DCN21_HDMI_KEEPOUT_MODE | DCN21_HDMI_PACKET_GEN_VERSION;
+	// Round 9: enc1_stream_encoder_hdmi_set_stream_attribute() as in the
+	// trace for HDMI-A-1: HDMI_CONTROL 0x10019 (keepout, no extra null
+	// packet, packet gen v1, unscrambled control line 1), VBI 0x31, GC
+	// 0x4 (AVMUTE_CONT), and at the end HDMI_DB_DISABLE.
+	uint32 hdmiCntl = DCN21_HDMI_KEEPOUT_MODE
+		| DCN21_HDMI_NO_EXTRA_NULL_PACKET_FILLED
+		| DCN21_HDMI_PACKET_GEN_VERSION
+		| (1u << DCN21_HDMI_UNSCRAMBLED_LINE_NUM_SHIFT);
 	if (scramble) {
 		hdmiCntl |= DCN21_HDMI_DATA_SCRAMBLE_EN;
 		if (head.timing.pixelKHz > kHdmiScrambleThresholdKHz)
 			hdmiCntl |= DCN21_HDMI_CLOCK_CHANNEL_RATE;
 	}
 	dcn21_write(DCN21_HDMI_CONTROL + dig, hdmiCntl);
-	dcn21_write(DCN21_HDMI_DB_CONTROL + dig, 0);
-	dcn21_write(DCN21_HDMI_GC + dig, 0);
 	dcn21_write(DCN21_HDMI_VBI_PACKET_CONTROL + dig,
 		DCN21_HDMI_NULL_SEND | DCN21_HDMI_GC_SEND | DCN21_HDMI_GC_CONT);
+	dcn21_write(DCN21_HDMI_GC + dig, DCN21_HDMI_GC_AVMUTE_CONT);
+	// The trace writes HDMI_DB_CONTROL 0x9001 here (DB_DISABLE plus pending
+	// status bits written back), then AFMT_CNTL 0x1 (AFMT_AUDIO_CLOCK_EN,
+	// enc1_stream_encoder_hdmi_set_stream_attribute()).
+	dcn21_update(DCN21_HDMI_DB_CONTROL + dig, DCN21_HDMI_DB_DISABLE,
+		DCN21_HDMI_DB_DISABLE);
+	dcn21_update(DCN21_AFMT_CNTL + dig, DCN21_AFMT_AUDIO_CLOCK_EN,
+		DCN21_AFMT_AUDIO_CLOCK_EN);
 
 	if (head.hdmiAvi) {
-		// CEA-861 AVI InfoFrame payload (13 bytes, RGB 8 bpc):
-		// PB1: Y=0 (RGB), A0=1 (active format valid), B=0, S=0 -> 0x10
-		// PB2: C=0 (no data), M=0 (no data), R=8 (same as picture) -> 0x08
-		// PB3: ITC=0, EC=0, Q=2 (full) or Q=1 (limited), SC=0
+		// Round 9 (D11): the AVI frame of the trace for HDMI-A-1
+		// (mod_build_hdmi_avi_infoframe via dc_resource set_avi_info_frame):
+		// PB1 0x1e: Y=0 (RGB), A0=1, B=3 (bar info valid), S=2 (underscan);
+		// PB2 0x08: R=8 (same as picture); PB3 0x80: ITC=1, Q=0 (default
+		// for the VIC); PB4: VIC (16 for 1920x1080@60, the trace mode,
+		// else 0); bars: top 0, bottom v_total+1, left 0, right h_total+1.
+		// Checksum 0xae for the trace mode, as GENERIC_0 0x80081eae.
+		// dcn_hdmi_limited_range true sets Q=1 (limited) instead.
+		const dcn_timing& t = head.timing;
 		uint8 pb[13];
 		memset(pb, 0, sizeof(pb));
-		pb[0] = 0x10;
+		pb[0] = 0x1e;
 		pb[1] = 0x08;
-		pb[2] = head.hdmiLimited ? (1u << 2) : (2u << 2);
+		pb[2] = 0x80 | (head.hdmiLimited ? (1u << 2) : 0);
+		pb[3] = dcn21_is_trace_mode(t) ? 16 : 0;
+		uint32 bottom = t.vTotal + 1;
+		uint32 right = t.hTotal + 1;
+		pb[7] = (uint8)bottom;
+		pb[8] = (uint8)(bottom >> 8);
+		pb[11] = (uint8)right;
+		pb[12] = (uint8)(right >> 8);
 		uint32 sum = 0x82u + 0x02u + 13u;
 		for (int i = 0; i < 13; i++)
 			sum += pb[i];
@@ -707,24 +932,154 @@ dcn21_program_hdmi_signal(const dcn21_head& head)
 			| ((uint32)pb[9] << 16) | ((uint32)pb[10] << 24);
 		uint32 d3 = (uint32)pb[11] | ((uint32)pb[12] << 8);
 
-		dcn21_update(DCN21_AFMT_INFOFRAME_CONTROL0 + dig,
-			DCN21_AFMT_AVI_INFO_VERSION_MASK,
-			2u << DCN21_AFMT_AVI_INFO_VERSION_SHIFT);
+		// Round 9: DCN sends the AVI frame as generic packet 0
+		// (enc1_update_generic_info_packet(), enc1_update_hdmi_info_packet();
+		// the trace: CONFLICT_CLR, index 0, header 0xd0282, the 8 data
+		// words, GENERIC0_IMMEDIATE_UPDATE, GENERIC0 SEND|CONT, line 2).
+		// HDMI_INFOFRAME_CONTROL0/1 are the audio frame there, not AVI.
+		dcn21_update(DCN21_AFMT_VBI_PACKET_CONTROL + dig,
+			DCN21_AFMT_GENERIC_CONFLICT_CLR, DCN21_AFMT_GENERIC_CONFLICT_CLR);
+		dcn21_update(DCN21_AFMT_VBI_PACKET_CONTROL + dig,
+			DCN21_AFMT_GENERIC_INDEX_MASK | DCN21_AFMT_GENERIC_CONFLICT_CLR, 0);
 		dcn21_write(DCN21_AFMT_GENERIC_HDR + dig, hdr);
 		dcn21_write(DCN21_AFMT_GENERIC_0 + dig, d0);
 		dcn21_write(DCN21_AFMT_GENERIC_0 + 1 + dig, d1);
 		dcn21_write(DCN21_AFMT_GENERIC_0 + 2 + dig, d2);
 		dcn21_write(DCN21_AFMT_GENERIC_0 + 3 + dig, d3);
-		dcn21_write(DCN21_HDMI_INFOFRAME_CONTROL1 + dig, 2u);
-		dcn21_update(DCN21_HDMI_INFOFRAME_CONTROL0 + dig,
-			DCN21_HDMI_AVI_INFO_SEND | DCN21_HDMI_AVI_INFO_CONT,
-			DCN21_HDMI_AVI_INFO_SEND | DCN21_HDMI_AVI_INFO_CONT);
+		for (uint32 i = 4; i < 8; i++)
+			dcn21_write(DCN21_AFMT_GENERIC_0 + i + dig, 0);
+		dcn21_update(DCN21_AFMT_VBI_PACKET_CONTROL1 + dig,
+			DCN21_AFMT_GENERIC0_IMMEDIATE_UPDATE,
+			DCN21_AFMT_GENERIC0_IMMEDIATE_UPDATE);
+		dcn21_write(DCN21_HDMI_GENERIC_PACKET_CTRL0 + dig,
+			DCN21_HDMI_GENERIC0_SEND | DCN21_HDMI_GENERIC0_CONT);
+		dcn21_update(DCN21_HDMI_GENERIC_PACKET_CTRL1 + dig,
+			DCN21_HDMI_GENERIC0_LINE_MASK, 2);
 	}
+	// enc1_update_hdmi_info_packets(): the other generic slots are off
+	// (the trace: GENERIC_PACKET_CONTROL2, 3 and 4 = 0).
+	dcn21_write(DCN21_HDMI_GENERIC_PACKET_CTRL2 + dig, 0);
+	dcn21_write(DCN21_HDMI_GENERIC_PACKET_CTRL3 + dig, 0);
+	dcn21_write(DCN21_HDMI_GENERIC_PACKET_CTRL4 + dig, 0);
 
 	HEADLOG("hdmi dig%" B_PRIu32 ": cntl 0x%08" B_PRIx32 " avi %s range %s"
 		" scramble %s\n", head.dig, dcn21_read(DCN21_HDMI_CONTROL + dig),
 		head.hdmiAvi ? "on" : "off", head.hdmiLimited ? "limited" : "full",
 		scramble ? "on" : "off");
+}
+
+
+// Round 9 (D5): Linux's plane for HDMI-A-1 in the trace mode is a pipe
+// split, HUBP1 and HUBP2 each fetching half the width (viewport start 0
+// and 0x3c0) and blended in MPCC1 -> MPCC2 onto OPP1, with amdgpu's DML
+// values for request sizes, TTU, prefetch, watermarks and DPPCLK. That is
+// 802 ordered writes (dcn21_plane_1080p60.h, generated from the trace by
+// scripts/dcn21-plane-from-trace.py), replayed as they were, with only the
+// surface address changed to R5's buffer (same format: linear, pitch 1920,
+// XRGB8888). The order matters: double-buffered registers under
+// OTG1_MASTER_UPDATE_LOCK and the pipe power-up (dcn20 dpp_pg_control,
+// hubp_pg_control: DC_IP_REQUEST_CNTL, DOMAIN PG_CONFIG 0, then REG_WAIT
+// PGFSM_PWR_STATUS 0, up to 1000 x 1 us).
+#include "dcn21_plane_1080p60.h"
+
+
+static bool
+dcn21_wait_domain_on(uint32 domain)
+{
+	for (int i = 0; i < 1000; i++) {
+		uint32 status = dcn21_read(DCN21_DOMAIN_PG_STATUS(domain));
+		if (status == 0xffffffff) {
+			sAccessLost = true;
+			return false;
+		}
+		if ((status & DCN21_DOMAIN_PGFSM_PWR_STATUS_MASK) == 0)
+			return true;
+		spin(1);
+	}
+	return false;
+}
+
+
+static status_t
+dcn21_replay_plane(uint64 surfMc)
+{
+	// DPPCLK_DTO_CTRL: only the pipe 1 and pipe 2 fields (bits 4..11).
+	const uint32 kDppclkPipes12 = 0x00000ff0u;
+	uint32 written = 0;
+	for (uint32 i = 0; i < sizeof(kDcn21Plane1080p60)
+			/ sizeof(kDcn21Plane1080p60[0]); i++) {
+		const dcn21_trace_write& w = kDcn21Plane1080p60[i];
+		switch (w.kind) {
+			case 0:
+				Write32(OUT, w.byte, w.value);
+				break;
+			case 1:
+				Write32(OUT, w.byte, (uint32)surfMc);
+				break;
+			case 2:
+				Write32(OUT, w.byte, (uint32)(surfMc >> 32));
+				break;
+			case 3:
+			{
+				uint32 old = Read32(OUT, w.byte);
+				if (old == 0xffffffff) {
+					sAccessLost = true;
+					return B_IO_ERROR;
+				}
+				Write32(OUT, w.byte, (old & ~kDppclkPipes12)
+					| (w.value & kDppclkPipes12));
+				break;
+			}
+			case 4:
+			{
+				bool on = true;
+				for (uint32 d = 2; d <= 5; d++) {
+					uint32 config = dcn21_read(DCN21_DOMAIN_PG_CONFIG(d));
+					if ((config & DCN21_DOMAIN_POWER_GATE) == 0
+						&& !dcn21_wait_domain_on(d))
+						on = false;
+				}
+				HEADLOG("plane replay row %" B_PRIu32 ": pipe power %s (domain2"
+					" 0x%08" B_PRIx32 " 3 0x%08" B_PRIx32 " 4 0x%08" B_PRIx32
+					" 5 0x%08" B_PRIx32 ")\n", i, on ? "on" : "NOT ON",
+					dcn21_read(DCN21_DOMAIN_PG_STATUS(2)),
+					dcn21_read(DCN21_DOMAIN_PG_STATUS(3)),
+					dcn21_read(DCN21_DOMAIN_PG_STATUS(4)),
+					dcn21_read(DCN21_DOMAIN_PG_STATUS(5)));
+				if (!on)
+					return B_TIMED_OUT;
+				break;
+			}
+		}
+		written++;
+		// Stop if the block stops answering (checked every 32 writes).
+		if ((i & 31) == 31 && dcn21_read(DCN21_DMCUB_CNTL) == 0xffffffff) {
+			sAccessLost = true;
+			return B_IO_ERROR;
+		}
+	}
+	HEADLOG("plane replay: %" B_PRIu32 " trace writes (pipe split hubp1 +"
+		" hubp2 onto opp1)\n", written);
+	return sAccessLost ? B_IO_ERROR : B_OK;
+}
+
+
+// Pipe power-up for the one-pipe path (other modes): dcn20_dpp_pg_control()
+// then dcn20_hubp_pg_control() for pipe n: DOMAIN 2n+1, then 2n.
+static bool
+dcn21_pipe_power_on(uint32 pipe)
+{
+	dcn21_write(DCN21_DC_IP_REQUEST_CNTL, 1);
+	dcn21_update(DCN21_DOMAIN_PG_CONFIG(2 * pipe + 1), DCN21_DOMAIN_POWER_GATE,
+		0);
+	dcn21_update(DCN21_DOMAIN_PG_CONFIG(2 * pipe), DCN21_DOMAIN_POWER_GATE, 0);
+	dcn21_write(DCN21_DC_IP_REQUEST_CNTL, 0);
+	bool on = dcn21_wait_domain_on(2 * pipe + 1) && dcn21_wait_domain_on(2 * pipe);
+	HEADLOG("pipe%" B_PRIu32 " power %s (dpp 0x%08" B_PRIx32 " hubp 0x%08"
+		B_PRIx32 ")\n", pipe, on ? "on" : "NOT ON",
+		dcn21_read(DCN21_DOMAIN_PG_STATUS(2 * pipe + 1)),
+		dcn21_read(DCN21_DOMAIN_PG_STATUS(2 * pipe)));
+	return on;
 }
 
 
@@ -778,7 +1133,27 @@ dcn21_enable_real_plane(dcn21_head& head)
 		fbBase = 0xf400000000ull;
 	uint64 surfMc = fbBase + vramOffset;
 
+	// Round 9 (D5): the trace mode on OTG1 is programmed exactly as amdgpu
+	// did (pipe split, DML values from the trace).
+	if (dcn21_is_trace_mode(head.timing) && head.otg == 1
+		&& pitchPixels == 1920) {
+		dcn_step("plane-replay");
+		status_t replay = dcn21_replay_plane(surfMc);
+		head.planeOn = replay == B_OK;
+		dcn21_log_chain(head, "after plane");
+		HEADLOG("plane on: replay %s, hubp1+hubp2 surf 0x%" B_PRIx64 " %" B_PRIu32
+			"x%" B_PRIu32 " pitch %" B_PRIu32 " smu(cnt=%" B_PRIu32 " disp=%"
+			B_PRIu32 " dpp=%" B_PRIu32 " dcf=%" B_PRIu32 ")\n", strerror(replay),
+			surfMc, width, height, pitchPixels, rCnt, rDisp, rDpp, rDcf);
+		return replay;
+	}
+
+	// Other modes: one pipe, no split, and no DML values (R5 has no DML;
+	// docs/DISPLAY-DCN.md, D5). The pipe is powered up first, which round 8
+	// did not do.
 	uint32 o = head.otg;
+	if (!dcn21_pipe_power_on(o))
+		return B_TIMED_OUT;
 	uint32 hubp = o * DCN21_HUBP_STRIDE;
 	uint32 dpp = o * DCN21_DPP_STRIDE;
 	uint32 mpcc = o * DCN21_MPCC_STRIDE;
@@ -838,10 +1213,16 @@ dcn21_dmub_hw_init()
 		cntl, (cntl & DCN21_DMCUB_ENABLE) != 0 ? "enabled" : "off",
 		mem, scratch0, inBase, inSize, inRptr, inWptr);
 
-	if (!dcn_setting("dcn_dmub_hw_init", false))
+	// Round 9: step 2 needs the DMCUB (the VBIOS tables run there), so it
+	// starts with dcn_hdmi_modeset too, as amdgpu_dm always starts it.
+	if (!dcn_setting("dcn_dmub_hw_init", false)
+		&& !dcn_setting("dcn_hdmi_modeset", false))
 		return;
-	if (cntl == 0xffffffff || (cntl & DCN21_DMCUB_ENABLE) != 0)
+	if (cntl == 0xffffffff || (cntl & DCN21_DMCUB_ENABLE) != 0) {
+		HEADLOG("dmub_hw_init: not started (cntl 0x%08" B_PRIx32
+			": running already or no answer), step 2 cannot use it\n", cntl);
 		return;
+	}
 
 	// Round 7: dmub_srv_hw_init() for firmware the PSP loaded (Linux v6.12
 	// dmub_srv.c dmub_srv_hw_init(), dmub_dcn20.c reset, setup_windows,
@@ -963,11 +1344,26 @@ dcn21_dmub_hw_init()
 	dcn21_update(DCN21_DMCUB_CNTL, DCN21_DMCUB_SOFT_RESET, 0);
 	// dm_dmub_hw_init() then waits for the firmware (dmub_srv_wait_for_
 	// auto_load): SCRATCH0 bits 0 and 1 (the trace reads 0x3 at once).
-	bool ready = dcn21_wait_set(DCN21_DMCUB_SCRATCH0, 1u, 100000);
+	bool ready = dcn21_wait_set(DCN21_DMCUB_SCRATCH0, 1u, 100000)
+		&& dcn21_wait_set(DCN21_DMCUB_SCRATCH0, 2u, 100000);
+	// Round 9 (D15): amdgpu later reads DMCUB_CNTL 0x190000, PWAIT_MODE_
+	// STATUS set (the firmware idles in pwait). Wait up to 100 ms for it, as
+	// information; the inbox works without it.
+	bool idle = ready && dcn21_wait_set(DCN21_DMCUB_CNTL,
+		DCN21_DMCUB_PWAIT_MODE_STATUS, 100000);
 	dcn_marker_clear();
+	if (ready) {
+		// The inbox ring the VBIOS commands go into (dcn21_dmub_vbios()).
+		sDmubInbox = cpu + mailAt;
+		sDmubInboxBytes = kRingBytes;
+		sDmubWptr = 0;
+		sDmubReady = true;
+	}
 	HEADLOG("dmub_hw_init: %s (cntl 0x%08" B_PRIx32 " scratch0 0x%08" B_PRIx32
-		")\n", ready ? "DMUB hardware initialized" : "scratch0 timeout",
-		dcn21_read(DCN21_DMCUB_CNTL), dcn21_read(DCN21_DMCUB_SCRATCH0));
+		", pwait %s)\n", ready ? "DMUB hardware initialized"
+			: "scratch0 timeout",
+		dcn21_read(DCN21_DMCUB_CNTL), dcn21_read(DCN21_DMCUB_SCRATCH0),
+		idle ? "yes" : "no");
 }
 
 
@@ -986,9 +1382,12 @@ dcn21_dpms_on(dcn21_head& head)
 
 	// setup_dio_stream_attribute(): enc1_setup_stereo_sync(otg, false), then
 	// enc1_stream_encoder_{dvi,hdmi}_set_stream_attribute().
-	dcn21_update(DCN21_DIG_FE_CNTL + dig, DCN21_DIG_STEREOSYNC_SELECT_MASK
-		| DCN21_DIG_STEREOSYNC_GATE_EN, (head.otg
-			<< DCN21_DIG_STEREOSYNC_SELECT_SHIFT) | DCN21_DIG_STEREOSYNC_GATE_EN);
+	// enc1_setup_stereo_sync(): REG_UPDATE of the select, then of the gate
+	// (the trace: DIG1_DIG_FE_CNTL 0x11, then 0x111).
+	dcn21_update(DCN21_DIG_FE_CNTL + dig, DCN21_DIG_STEREOSYNC_SELECT_MASK,
+		head.otg << DCN21_DIG_STEREOSYNC_SELECT_SHIFT);
+	dcn21_update(DCN21_DIG_FE_CNTL + dig, DCN21_DIG_STEREOSYNC_GATE_EN,
+		DCN21_DIG_STEREOSYNC_GATE_EN);
 	dcn21_dig_encoder_stream_setup_v1_5 stream;
 	memset(&stream, 0, sizeof(stream));
 	stream.digid = (uint8)head.dig;
@@ -1002,6 +1401,7 @@ dcn21_dpms_on(dcn21_head& head)
 	HEADLOG("digxencodercontrol stream setup: %s\n", strerror(status));
 	if (status != B_OK)
 		return status;
+	dcn21_log_chain(head, "after encoder");
 	dcn21_update(DCN21_DIG_FE_CNTL + dig, DCN21_DIG_TMDS_PIXEL_ENCODING
 		| DCN21_DIG_TMDS_COLOR_FORMAT_MASK, 0);
 
@@ -1032,12 +1432,54 @@ dcn21_dpms_on(dcn21_head& head)
 	tx.symclk_10khz = t.pixelKHz / 10;
 	tx.hpdsel = (uint8)(head.hpd + 1);
 	tx.digfe_sel = 0;	// dig_encoder_sel_to_atom() is 0 after DCE 8
-	tx.connobj_id = head.connectorObject;
+	// Round 9 (D6): the trace's DMUB command has connobj_id 0 for HDMI-A-1
+	// (dcn10_link_encoder_enable_tmds_output() leaves connector_obj_id
+	// unset); only the eDP commands carry 0x14.
+	tx.connobj_id = 0;
 	status = dcn21_run_table(kTableTransmitterControl, &tx, sizeof(tx));
 	HEADLOG("dig1transmittercontrol enable: %s\n", strerror(status));
 	if (status != B_OK)
 		return status;
 	head.phyOn = true;
+	dcn21_log_chain(head, "after transmitter");
+
+	// Round 9 (D14): enable_link_hdmi() -> write_scdc_data() / read_scdc_
+	// data() over DDC (the trace does it right after the transmitter).
+	if (head.hdmiSignal) {
+		dcn_step("scdc");
+		status_t dcn21_scdc_write_tmds_config(int32 ddcPad, uint8 value,
+			uint8* _status);
+		uint8 scramblerStatus = 0;
+		status_t scdc = dcn21_scdc_write_tmds_config(head.ddcPad,
+			head.timing.pixelKHz > kHdmiScrambleThresholdKHz ? 3 : 0,
+			&scramblerStatus);
+		HEADLOG("scdc tmds_config: %s (status 0x%02x; no answer is normal"
+			" for an HDMI 1.4 sink)\n", strerror(scdc), scramblerStatus);
+	}
+
+	// Round 9: the transmitter table leaves DIG_BE_CNTL without a front end
+	// (round 8: be 0x10020000 / 0x10030000, FE_SOURCE_SELECT 0, so no pixels
+	// reach the PHY). Linux v6.12 link_set_dpms_on() after enable_link():
+	// "This second call is needed to reconfigure the DIG as a workaround
+	// for the incorrect value being applied from transmitter control" ->
+	// link_enc->funcs->setup() (dcn10_link_encoder_setup, DIG_MODE), then
+	// dc->hwss.enable_stream() -> dcn20_enable_stream() ->
+	// setup_dio_stream_encoder() -> connect_dig_be_to_fe(). The trace ends
+	// with DIG1_DIG_BE_CNTL 0x10030000 -> 0x10030200 after the transmitter.
+	dcn_step("dig-reconnect");
+	uint32 beAfterTx = dcn21_read(DCN21_DIG_BE_CNTL + dig);
+	dcn21_update(DCN21_DIG_BE_CNTL + dig, DCN21_DIG_MODE_MASK,
+		(head.hdmiSignal ? DCN21_DIG_MODE_HDMI : DCN21_DIG_MODE_DVI)
+			<< DCN21_DIG_MODE_SHIFT);
+	dcn21_update(DCN21_DIG_BE_CNTL + dig, DCN21_DIG_FE_SOURCE_SELECT_MASK,
+		dcn21_read(DCN21_DIG_BE_CNTL + dig) | ((1u << head.dig)
+			<< DCN21_DIG_FE_SOURCE_SELECT_SHIFT));
+	HEADLOG("dig%" B_PRIu32 " be after transmitter 0x%08" B_PRIx32
+		" -> 0x%08" B_PRIx32 " (setup + connect_dig_be_to_fe)\n", head.dig,
+		beAfterTx, dcn21_read(DCN21_DIG_BE_CNTL + dig));
+	if (sAccessLost)
+		return B_IO_ERROR;
+	dcn21_log_chain(head, "after reconnect");
 
 	return B_OK;
 }
@@ -1055,20 +1497,21 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 
 	dcn21_head head;
 	memset(&head, 0, sizeof(head));
-	head.hdmiSignal = dcn_setting("dcn_hdmi_signal", false);
+	// Round 9 (D7): HDMI signalling by default on an HDMI connector, as the
+	// trace; dcn_hdmi_signal false is the DVI fallback.
+	head.hdmiSignal = dcn_setting("dcn_hdmi_signal", true);
 	head.hdmiAvi = dcn_setting("dcn_hdmi_avi", head.hdmiSignal);
 	head.hdmiLimited = dcn_setting("dcn_hdmi_limited_range", false);
 	head.hdmiScramble = dcn_setting("dcn_hdmi_scrambling", false);
 	head.realPlane = dcn_setting("dcn_hdmi_plane", false);
+	head.ddcPad = state->ddcPad;
 	sAccessLost = false;
 
-	uint32 dmcub = dcn21_read(DCN21_DMCUB_CNTL);
-	if (dmcub == 0xffffffff
-		|| ((dmcub & DCN21_DMCUB_ENABLE) != 0
-			&& !dcn_setting("dcn_dmub_allow_vbios", false))) {
-		HEADLOG("dmcub cntl 0x%08" B_PRIx32 ": %s, not started\n", dmcub,
-			dmcub == 0xffffffff ? "does not answer"
-				: "DMCUB is enabled (set dcn_dmub_allow_vbios true to override)");
+	// Round 9 (D2): the VBIOS tables run only in the DMCUB.
+	if (!sDmubReady) {
+		HEADLOG("DMUB is not running (cntl 0x%08" B_PRIx32 "): the VBIOS"
+			" tables run only there, not started\n",
+			dcn21_read(DCN21_DMCUB_CNTL));
 		return B_NOT_ALLOWED;
 	}
 	uint32 maxKHz = head.hdmiSignal ? kHdmi20MaxKHz : kDviSingleLinkKHz;
@@ -1160,10 +1603,35 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 	uint32 opp = head.otg * DCN21_OPP_STRIDE;
 	uint32 otg = head.otg * DCN21_OTG_STRIDE;
 
+	// Round 9: what Linux's dc init does for this link and PLL only (never
+	// the panel's). D8: dcn10 link encoder hw_init sets TMDS_CTL0 on every
+	// DIG (the trace reads DIG1_TMDS_CTL_BITS 0x1, writes 0x1). D9: the
+	// clock sources power down at init (DMUB SET_PIXEL_CLOCK pixclk 0 for
+	// PLLs 0x14..0x18, encoder mode 0x0f, miscinfo 0x01 FORCE_PROG_PPLL,
+	// crtc 0xff, dce110_clock_source_power_down()); here only ours.
+	dcn_step("init");
+	dcn21_update(DCN21_TMDS_CTL_BITS + head.dig * DCN21_DIG_STRIDE,
+		DCN21_TMDS_CTL0, DCN21_TMDS_CTL0);
+	{
+		dcn21_set_pixel_clock_v1_7 off;
+		memset(&off, 0, sizeof(off));
+		off.pll_id = (uint8)(kAtomComboPhyPll0 + head.pll);
+		off.encoder_mode = 0x0f;
+		off.miscinfo = kPixelClockForceProgPpll;
+		off.crtc_id = kAtomCrtcInvalid;
+		status_t offStatus = dcn21_run_table(kTableSetPixelClock, &off,
+			sizeof(off));
+		HEADLOG("pll combophy%" B_PRIu32 " power down first: %s\n", head.pll,
+			strerror(offStatus));
+		if (offStatus != B_OK)
+			return offStatus;
+	}
+	dcn21_log_chain(head, "init");
+
 	dcn_step("fmt");	// round 8
 	// dce110_apply_single_controller_ctx_to_hw(), in its order.
 	// disable_stream_gating: DSC only; no DSC on this stream.
-	dcn21_program_fmt(opp);
+	dcn21_program_fmt(opp, head.hdmiSignal);
 	status_t status = dcn21_enable_stream_timing(head);
 	if (status != B_OK) {
 		dcn21_head_off(head);
@@ -1202,6 +1670,17 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 	}
 
 	snooze(100000);
+	// Round 9 (D3, D4, D16): every link Linux has running, checked before
+	// "head on". The head stays on either way, so the monitor can still be
+	// looked at; the line names the first link that does not run.
+	const char* broken = dcn21_check_chain(head);
+	dcn21_log_chain(head, "head on");
+	if (broken != NULL)
+		HEADLOG("chain broken: %s\n", broken);
+	else {
+		HEADLOG("chain ok: pixel clock on, back end has its front end, DIG"
+			" enabled with symbol clock, no DIO FIFO error\n");
+	}
 	uint32 dig = head.dig * DCN21_DIG_STRIDE;
 	HEADLOG("head on: otg%" B_PRIu32 " control 0x%08" B_PRIx32 " frame %"
 		B_PRIu32 " pixel rate 0x%08" B_PRIx32 " dig%" B_PRIu32 " fe 0x%08"
