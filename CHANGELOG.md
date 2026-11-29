@@ -24,7 +24,7 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - New `scripts/hw-trace/capture-dp.sh` (on the stick as `dp.sh` beside `trace.sh`): wraps the unchanged trace capture with a monitor on USB-C, adds `drm.debug 0x106`, the typec state, the PHY Alt Mode, HPD, AUX, DIG, DP and DTO registers before and after, the DPCD of each DP connector, debugfs link and PHY settings, and one unplug/plug. The Nov 2026 trace had both DP ports empty, so the write-by-write diff waits for that capture.
 - `boot-next dp1`: boot 1 detection, boot 2 training and stream, boot 3 the hotplug watch; host test: boots 1 to 3, then the file removed.
 - Mistake: the first build of this branch failed on two compile errors in the new files (`_sPrintf` without `<Debug.h>`, `shared_info->deviceID` is `pciID`); fixed before the second build. In the same round the HPD sense was changed to `SENSE_DELAYED` and the DIG setup after training added, both found by comparing with Linux again before the rebuild.
-- Tested: see the handover `generated/hdmi-handover/dp-round-1.md`. Not run on the 5625U; no DP or USB-C monitor test of any kind.
+- Tested: `scripts/build-locked.sh` (`jam_exit=0`, `mesa_exit=0`, no warnings in the DP files); QEMU/KVM private image copy boots to the desktop (no AMD GPU there, DP code not run); `boot-next dp1` host test. Not run on the 5625U; no DP or USB-C monitor test. Handover `generated/hdmi-handover/dp-round-1.md`.
 
 ## 2026-11-29 - Display: round 10b, the desktop on the HDMI screen, hot plug, and the Display page (opt-in)
 
