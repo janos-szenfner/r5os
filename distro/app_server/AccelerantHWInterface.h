@@ -99,6 +99,11 @@ public:
 	virtual	status_t			R5SetOutputs(const r5_output* outputs,
 									int32 count, int32 desktopWidth,
 									int32 desktopHeight);
+	// Round 10: the accelerant's hook, for the further screens it drives.
+	virtual	void*				R5AccelerantHook(uint32 feature) const
+									{ return fAccelerantHook != NULL
+										? fAccelerantHook(feature, NULL)
+										: NULL; }
 	// M11 review: the compositor's compose slot. SetMode takes it
 	// first, so a frame never uses a back buffer the new mode freed.
 	// Order: fWindowLock (write) -> the slot -> this interface.

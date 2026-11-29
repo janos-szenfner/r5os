@@ -172,6 +172,17 @@ public:
 									int32 desktopHeight);
 			int32				R5CountOutputs() const
 									{ return fR5OutputCount; }
+	// Round 10: a further screen whose monitor is unplugged is not part of
+	// the desktop (VirtualScreen leaves it out); the main screen always is.
+	virtual	bool				R5IsConnected() const { return true; }
+	// Round 10: the key a monitor is remembered by (vendor, product,
+	// serial from the EDID; air/OS DisplayLayout::MakeKey()), "" if none.
+	virtual	void				R5MonitorKey(char* key, size_t size) const
+									{ if (size > 0) key[0] = '\0'; }
+	// Round 10: the accelerant hook of the main screen's interface, for the
+	// further screens it drives (r5_display_outputs.h); NULL elsewhere.
+	virtual	void*				R5AccelerantHook(uint32 feature) const
+									{ return NULL; }
 // SPDX-SnippetEnd
 
 protected:

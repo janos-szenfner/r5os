@@ -17,8 +17,15 @@
 #include <syslog.h>
 #include <unistd.h>
 
+#include <Autolock.h>
 #include <FindDirectory.h>
 
+#include <sys/stat.h>
+
+#include <edid.h>
+
+#include "AccelerantBuffer.h"
+#include <r5_monitor_key.h>
 #include "MallocBuffer.h"
 
 
@@ -64,6 +71,43 @@ r5_multi_screen_enabled()
 
 
 bool
+r5_multi_screen_place(const char* key, int32* x, int32* y)
+{
+	if (key == NULL || key[0] == '\0' || x == NULL || y == NULL)
+		return false;
+	char prefix[96];
+	snprintf(prefix, sizeof(prefix), "multi_screen_place %s", key);
+	char value[64];
+	if (!r5_settings_line(prefix, value, sizeof(value)))
+		return false;
+	int px = 0;
+	int py = 0;
+	if (sscanf(value, "%d %d", &px, &py) != 2 || px < 0 || py < 0
+		|| px > (int)kMaxSize * 4 || py > (int)kMaxSize * 4)
+		return false;
+	*x = px;
+	*y = py;
+	return true;
+}
+
+
+bigtime_t
+r5_multi_screen_settings_time()
+{
+	char path[B_PATH_NAME_LENGTH];
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, false, path,
+			sizeof(path)) != B_OK
+		|| strlcat(path, kSettingsFile, sizeof(path)) >= sizeof(path))
+		return 0;
+	struct stat st;
+	if (stat(path, &st) != 0)
+		return 0;
+	return (bigtime_t)st.st_mtim.tv_sec * 1000000
+		+ st.st_mtim.tv_nsec / 1000;
+}
+
+
+bool
 r5_multi_screen_test_output(uint32* width, uint32* height)
 {
 	char value[64];
@@ -93,8 +137,20 @@ R5OutputHWInterface::R5OutputHWInterface(uint32 width, uint32 height,
 	fFront(NULL),
 	fScreenID(-1),
 	fDumpThread(-1),
-	fQuitSem(-1)
+	fQuitSem(-1),
+	fHardware(false),
+	fIndex(0),
+	fGetOutput(NULL),
+	fSetOutputMode(NULL),
+	fOutputOff(NULL),
+	fGeneration(NULL),
+	fLastGeneration(0),
+	fSettingsTime(0),
+	fHardwareFront(NULL),
+	fActive(false),
+	fPollThread(-1)
 {
+	memset(&fInfo, 0, sizeof(fInfo));
 	memset(&fMode, 0, sizeof(fMode));
 	fMode.virtual_width = width;
 	fMode.virtual_height = height;
@@ -114,10 +170,174 @@ R5OutputHWInterface::R5OutputHWInterface(uint32 width, uint32 height,
 }
 
 
+// Round 10: a display head of the accelerant that drives the main screen
+// (r5_display_outputs.h). The mode until the monitor tells more is the one
+// the head can drive (1920x1080@60); it is only a placeholder while nothing
+// is plugged in, and the screen is then not part of the desktop.
+R5OutputHWInterface::R5OutputHWInterface(HWInterface* main, uint32 index)
+	:
+	HWInterface(),
+	fFront(NULL),
+	fScreenID(-1),
+	fDumpThread(-1),
+	fQuitSem(-1),
+	fHardware(true),
+	fIndex(index),
+	fGetOutput(NULL),
+	fSetOutputMode(NULL),
+	fOutputOff(NULL),
+	fGeneration(NULL),
+	fLastGeneration(0),
+	fSettingsTime(0),
+	fHardwareFront(NULL),
+	fActive(false),
+	fPollThread(-1)
+{
+	memset(&fInfo, 0, sizeof(fInfo));
+	memset(&fMode, 0, sizeof(fMode));
+	if (main != NULL) {
+		fGetOutput = (r5_get_display_output_hook)main->R5AccelerantHook(
+			R5_GET_DISPLAY_OUTPUT);
+		fSetOutputMode = (r5_set_display_output_mode_hook)
+			main->R5AccelerantHook(R5_SET_DISPLAY_OUTPUT_MODE);
+		fOutputOff = (r5_display_output_off_hook)main->R5AccelerantHook(
+			R5_DISPLAY_OUTPUT_OFF);
+		fGeneration = (r5_display_outputs_generation_hook)
+			main->R5AccelerantHook(R5_DISPLAY_OUTPUTS_GENERATION);
+	}
+	snprintf(fName, sizeof(fName), "Output %" B_PRIu32, index + 1);
+	// The placeholder: the head's one mode (CEA 1920x1080@60).
+	fMode.virtual_width = 1920;
+	fMode.virtual_height = 1080;
+	fMode.space = B_RGB32;
+	fMode.timing.pixel_clock = 148500;
+	fMode.timing.h_display = 1920;
+	fMode.timing.h_sync_start = 2008;
+	fMode.timing.h_sync_end = 2052;
+	fMode.timing.h_total = 2200;
+	fMode.timing.v_display = 1080;
+	fMode.timing.v_sync_start = 1084;
+	fMode.timing.v_sync_end = 1089;
+	fMode.timing.v_total = 1125;
+	fMode.timing.flags = B_POSITIVE_HSYNC | B_POSITIVE_VSYNC;
+}
+
+
 R5OutputHWInterface::~R5OutputHWInterface()
 {
 	Shutdown();
+	if (fHardware && fActive && fOutputOff != NULL)
+		fOutputOff(fIndex);
+	delete fHardwareFront;
 	delete fFront;
+}
+
+
+bool
+R5OutputHWInterface::_ReadInfo()
+{
+	if (fGetOutput == NULL)
+		return false;
+	r5_display_output_info info;
+	if (fGetOutput(fIndex, &info) != B_OK)
+		return false;
+	BAutolock _(fInfoLock);
+	fInfo = info;
+	strlcpy(fName, info.connector, sizeof(fName));
+	if (info.connected && info.modeCount > 0)
+		fMode = info.modes[0];
+	return true;
+}
+
+
+bool
+R5OutputHWInterface::_IsListed(const display_mode& mode) const
+{
+	BAutolock _(fInfoLock);
+	for (uint32 i = 0; i < fInfo.modeCount; i++) {
+		const display_mode& listed = fInfo.modes[i];
+		if (listed.virtual_width == mode.virtual_width
+			&& listed.virtual_height == mode.virtual_height
+			&& listed.timing.pixel_clock == mode.timing.pixel_clock
+			&& listed.timing.h_total == mode.timing.h_total
+			&& listed.timing.v_total == mode.timing.v_total)
+			return true;
+	}
+	return false;
+}
+
+
+bool
+R5OutputHWInterface::R5IsConnected() const
+{
+	if (!fHardware)
+		return true;
+	BAutolock _(fInfoLock);
+	return fActive && fInfo.connected;
+}
+
+
+// air/OS DisplayLayout::MakeKey() keys a monitor by its EDID identity, so a
+// place on the Display page comes back with that monitor (after a restart,
+// or on another port). The same here: vendor, product, serial.
+void
+R5OutputHWInterface::R5MonitorKey(char* key, size_t size) const
+{
+	if (size == 0)
+		return;
+	// From the same monitor_info the Display page reads with
+	// BScreen::GetMonitorInfo() (r5_monitor_key.h).
+	monitor_info info;
+	if (const_cast<R5OutputHWInterface*>(this)->GetMonitorInfo(&info) == B_OK)
+		r5_monitor_key(&info, key, size);
+	else
+		key[0] = 0;
+}
+
+
+// Round 10: hot plug. The accelerant bumps its generation when an output
+// is plugged in, unplugged, started or stopped; the placement on the
+// Display page is in the settings file. Either one hands this screen to
+// ScreenManager (_NotifyScreenChanged()), whose owner, the Desktop, then
+// sets the preferred mode again, which starts or stops the head here.
+status_t
+R5OutputHWInterface::_PollThread(void* data)
+{
+	R5OutputHWInterface* self = (R5OutputHWInterface*)data;
+	while (acquire_sem_etc(self->fQuitSem, 1, B_RELATIVE_TIMEOUT, 500000)
+			== B_TIMED_OUT)
+		self->_Poll();
+	return B_OK;
+}
+
+
+void
+R5OutputHWInterface::_Poll()
+{
+	bool changed = false;
+	if (fGeneration != NULL) {
+		uint32 generation = fGeneration();
+		if (generation != fLastGeneration) {
+			fLastGeneration = generation;
+			bool wasConnected = fInfo.connected;
+			if (_ReadInfo() && wasConnected != fInfo.connected) {
+				syslog(LOG_INFO, "app_server: screen %s %s\n", fName,
+					fInfo.connected ? "plugged in" : "unplugged");
+				changed = true;
+			}
+		}
+	}
+	bigtime_t settingsTime = r5_multi_screen_settings_time();
+	if (settingsTime != fSettingsTime) {
+		// A place the Display page stored (multi_screen_place).
+		fSettingsTime = settingsTime;
+		changed = true;
+	}
+	// Haiku's own path for a screen that changed: the ScreenChangeListener
+	// ScreenManager put on this interface -> ScreenManager::ScreenChanged()
+	// -> Desktop::ScreenChanged(), which sets the preferred mode again.
+	if (changed)
+		_NotifyScreenChanged();
 }
 
 
@@ -127,6 +347,25 @@ R5OutputHWInterface::Initialize()
 	status_t status = HWInterface::Initialize();
 	if (status != B_OK)
 		return status;
+	if (fHardware) {
+		if (fGetOutput == NULL || fSetOutputMode == NULL || fOutputOff == NULL
+			|| fGeneration == NULL)
+			return B_NOT_SUPPORTED;
+		fLastGeneration = fGeneration();
+		fSettingsTime = r5_multi_screen_settings_time();
+		_ReadInfo();
+		fQuitSem = create_sem(0, "r5 output poll");
+		if (fQuitSem >= 0) {
+			fPollThread = spawn_thread(&_PollThread, "r5 output hot plug",
+				B_LOW_PRIORITY, this);
+			if (fPollThread >= 0)
+				resume_thread(fPollThread);
+		}
+		syslog(LOG_INFO, "app_server: screen output %s: %s, %" B_PRIu32
+			" mode(s)\n", fName, fInfo.connected ? "connected"
+				: "not connected", fInfo.modeCount);
+		return B_OK;
+	}
 	fFront = new(std::nothrow) MallocBuffer(fMode.virtual_width,
 		fMode.virtual_height);
 	if (fFront == NULL || fFront->InitCheck() != B_OK)
@@ -153,10 +392,14 @@ R5OutputHWInterface::Shutdown()
 	if (fQuitSem >= 0) {
 		delete_sem(fQuitSem);
 		fQuitSem = -1;
+		status_t result;
 		if (fDumpThread >= 0) {
-			status_t result;
 			wait_for_thread(fDumpThread, &result);
 			fDumpThread = -1;
+		}
+		if (fPollThread >= 0) {
+			wait_for_thread(fPollThread, &result);
+			fPollThread = -1;
 		}
 	}
 	return B_OK;
@@ -166,6 +409,43 @@ R5OutputHWInterface::Shutdown()
 status_t
 R5OutputHWInterface::SetMode(const display_mode& mode)
 {
+	BAutolock infoLocker(fInfoLock);
+	if (fHardware) {
+		// Round 10: unplugged, or a mode the head cannot drive: the head
+		// goes off and the screen leaves the desktop (R5IsConnected()).
+		if (!fInfo.connected || !_IsListed(mode)) {
+			if (fActive)
+				fOutputOff(fIndex);
+			fActive = false;
+			if (fInfo.connected && !_IsListed(mode))
+				return B_BAD_VALUE;
+			_NotifyFrameBufferChanged();
+			return B_OK;
+		}
+		r5_display_output_buffer buffer;
+		memset(&buffer, 0, sizeof(buffer));
+		status_t status = fSetOutputMode(fIndex, &mode, &buffer);
+		if (status != B_OK || buffer.bits == NULL) {
+			fActive = false;
+			syslog(LOG_INFO, "app_server: screen %s: mode not set: %s\n",
+				fName, strerror(status));
+			_NotifyFrameBufferChanged();
+			return status != B_OK ? status : B_ERROR;
+		}
+		fMode = mode;
+		frame_buffer_config config;
+		memset(&config, 0, sizeof(config));
+		config.frame_buffer = buffer.bits;
+		config.bytes_per_row = buffer.bytesPerRow;
+		delete fHardwareFront;
+		fHardwareFront = new(std::nothrow) AccelerantBuffer(fMode, config);
+		fActive = fHardwareFront != NULL;
+		syslog(LOG_INFO, "app_server: screen %s: %" B_PRIu32 "x%" B_PRIu32
+			" on, buffer %p, %" B_PRIu32 " bytes per row\n", fName,
+			buffer.width, buffer.height, buffer.bits, buffer.bytesPerRow);
+		_NotifyFrameBufferChanged();
+		return fActive ? B_OK : B_NO_MEMORY;
+	}
 	// The test output has one mode, the size it was made with.
 	if (mode.virtual_width != fMode.virtual_width
 		|| mode.virtual_height != fMode.virtual_height)
@@ -191,7 +471,8 @@ R5OutputHWInterface::GetDeviceInfo(accelerant_device_info* info)
 	memset(info, 0, sizeof(*info));
 	info->version = B_ACCELERANT_VERSION;
 	strlcpy(info->name, fName, sizeof(info->name));
-	strlcpy(info->chipset, "R5 output", sizeof(info->chipset));
+	strlcpy(info->chipset, fHardware ? "R5 display head" : "R5 output",
+		sizeof(info->chipset));
 	strlcpy(info->serial_no, "0", sizeof(info->serial_no));
 	info->memory = fMode.virtual_width * fMode.virtual_height * 4;
 	return B_OK;
@@ -204,12 +485,20 @@ R5OutputHWInterface::GetModeList(display_mode** _modeList, uint32* _count)
 	if (_modeList == NULL || _count == NULL)
 		return B_BAD_VALUE;
 	// Callers free() the list.
-	display_mode* list = (display_mode*)malloc(sizeof(display_mode));
+	BAutolock _(fInfoLock);
+	uint32 count = fHardware ? fInfo.modeCount : 1;
+	if (fHardware && count == 0)
+		count = 1;
+		// the placeholder, so the screen keeps a mode while unplugged
+	display_mode* list = (display_mode*)malloc(sizeof(display_mode) * count);
 	if (list == NULL)
 		return B_NO_MEMORY;
-	*list = fMode;
+	if (fHardware && fInfo.modeCount > 0)
+		memcpy(list, fInfo.modes, sizeof(display_mode) * fInfo.modeCount);
+	else
+		*list = fMode;
 	*_modeList = list;
-	*_count = 1;
+	*_count = count;
 	return B_OK;
 }
 
@@ -240,6 +529,13 @@ R5OutputHWInterface::ProposeMode(display_mode* candidate,
 {
 	if (candidate == NULL)
 		return B_BAD_VALUE;
+	BAutolock _(fInfoLock);
+	if (fHardware && fInfo.modeCount > 0) {
+		if (_IsListed(*candidate))
+			return B_OK;
+		*candidate = fInfo.modes[0];
+		return B_BAD_VALUE;
+	}
 	*candidate = fMode;
 	return B_OK;
 }
@@ -250,7 +546,11 @@ R5OutputHWInterface::GetPreferredMode(display_mode* mode)
 {
 	if (mode == NULL)
 		return B_BAD_VALUE;
-	*mode = fMode;
+	BAutolock _(fInfoLock);
+	if (fHardware && fInfo.connected && fInfo.modeCount > 0)
+		*mode = fInfo.modes[0];
+	else
+		*mode = fMode;
 	return B_OK;
 }
 
@@ -261,6 +561,35 @@ R5OutputHWInterface::GetMonitorInfo(monitor_info* info)
 	if (info == NULL)
 		return B_BAD_VALUE;
 	memset(info, 0, sizeof(*info));
+	if (fHardware) {
+		BAutolock _(fInfoLock);
+		// The same fields AccelerantHWInterface::GetMonitorInfo() takes
+		// from the EDID.
+		if (!fInfo.hasEdid)
+			return B_ERROR;
+		const edid1_info& edid = fInfo.edid;
+		strlcpy(info->vendor, edid.vendor.manufacturer, sizeof(info->vendor));
+		if (edid.vendor.serial != 0) {
+			snprintf(info->serial_number, sizeof(info->serial_number),
+				"%" B_PRIu32, edid.vendor.serial);
+		}
+		info->product_id = edid.vendor.prod_id;
+		info->produced.week = edid.vendor.week;
+		info->produced.year = edid.vendor.year;
+		info->width = edid.display.h_size;
+		info->height = edid.display.v_size;
+		for (int32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
+			const edid1_detailed_monitor& monitor = edid.detailed_monitor[i];
+			if (monitor.monitor_desc_type == EDID1_SERIAL_NUMBER) {
+				strlcpy(info->serial_number, monitor.data.serial_number,
+					sizeof(info->serial_number));
+			} else if (monitor.monitor_desc_type == EDID1_MONITOR_NAME) {
+				strlcpy(info->name, monitor.data.monitor_name,
+					sizeof(info->name));
+			}
+		}
+		return B_OK;
+	}
 	strlcpy(info->vendor, "R5", sizeof(info->vendor));
 	strlcpy(info->name, fName, sizeof(info->name));
 	strlcpy(info->serial_number, "1", sizeof(info->serial_number));
@@ -320,6 +649,8 @@ R5OutputHWInterface::GetBrightness(float* brightness)
 RenderingBuffer*
 R5OutputHWInterface::FrontBuffer() const
 {
+	if (fHardware)
+		return fActive ? fHardwareFront : NULL;
 	return fFront;
 }
 

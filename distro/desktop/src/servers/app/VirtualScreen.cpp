@@ -24,6 +24,47 @@
 // SPDX-SnippetCopyrightText: 2026 R5OS Contributors
 // SPDX-License-Identifier: MIT
 #include <Region.h>
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+#	include "R5OutputHWInterface.h"
+#endif
+
+
+// Round 10 (docs/DISPLAY-DCN.md): a further screen whose monitor is
+// unplugged is not on the desktop.
+static bool
+r5_screen_connected(Screen* screen)
+{
+	return screen->HWInterface() == NULL
+		|| screen->HWInterface()->R5IsConnected();
+}
+
+
+// Round 10: where a further screen goes. The place stored for that monitor
+// (multi_screen_place in the radeon_hd settings, written by the Display
+// page) when it is right of or below (0, 0), overlaps no screen placed
+// before and touches one of them; right of the desktop, top aligned,
+// otherwise. An unplugged monitor gets no frame (an invalid one).
+static BRect
+r5_place_further_screen(Screen* screen, const BRegion& placed,
+	const BRect& desktop, int32 width, int32 height)
+{
+	if (!r5_screen_connected(screen))
+		return BRect();
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	char key[64];
+	screen->HWInterface()->R5MonitorKey(key, sizeof(key));
+	int32 x;
+	int32 y;
+	if (key[0] != '\0' && r5_multi_screen_place(key, &x, &y) && x >= 0
+		&& y >= 0 && x < 16384 && y < 16384) {
+		BRect frame(x, y, x + width - 1, y + height - 1);
+		BRect touch = frame.InsetByCopy(-1, -1);
+		if (!placed.Intersects(frame) && placed.Intersects(touch))
+			return frame;
+	}
+#endif
+	return BRect(desktop.right + 1, 0, desktop.right + width, height - 1);
+}
 // SPDX-SnippetEnd
 
 
@@ -163,26 +204,29 @@ VirtualScreen::AddScreen(Screen* screen, const ScreenConfigurations& configurati
 // SPDX-License-Identifier: MIT
 	// Step 4 (docs/DISPLAY-DCN.md): the first screen is the main screen at
 	// (0, 0) and owns the drawing engine and the drawing buffer of the whole
-	// desktop. Every further screen sits right of the one before, top
-	// aligned. UpdateFrame() hands them to the main screen's interface.
+	// desktop. Every further screen goes where r5_place_further_screen()
+	// says; one whose monitor is unplugged is left out (round 10).
+	// UpdateFrame() hands them to the main screen's interface.
 	BRect frame = screen->Frame();
 	if (fScreenList.CountItems() == 0) {
 		fDrawingEngine = screen->GetDrawingEngine();
 		fHWInterface = screen->HWInterface();
 	} else {
-		float right = 0;
-		for (int32 i = 0; i < fScreenList.CountItems(); i++)
-			right = max_c(right, fScreenList.ItemAt(i)->frame.right + 1);
-		frame.OffsetTo(right, 0);
+		BRegion placed;
+		GetScreenRegion(placed);
+		frame = r5_place_further_screen(screen, placed, fFrame,
+			frame.IntegerWidth() + 1, frame.IntegerHeight() + 1);
 	}
 	item->frame = frame;
 
-	monitor_info info;
-	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
-	currentConfigurations.Set(screen->ID(), hasInfo ? &info : NULL, frame,
-		mode);
-	fFrame = fFrame.IsValid() && fScreenList.CountItems() > 0
-		? (fFrame | frame) : frame;
+	if (frame.IsValid()) {
+		monitor_info info;
+		bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+		currentConfigurations.Set(screen->ID(), hasInfo ? &info : NULL,
+			frame, mode);
+		fFrame = fFrame.IsValid() && fScreenList.CountItems() > 0
+			? (fFrame | frame) : frame;
+	}
 // SPDX-SnippetEnd
 
 	fScreenList.AddItem(item);
@@ -223,6 +267,7 @@ VirtualScreen::UpdateFrame()
 	// Step 4: the desktop is the union of the screens at their places, as
 	// the TODO here asked; the main screen's interface gets the others.
 	BRect frame;
+	BRegion placed;
 	HWInterface::r5_output outputs[HWInterface::kR5MaxOutputs];
 	int32 outputCount = 0;
 	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
@@ -232,13 +277,18 @@ VirtualScreen::UpdateFrame()
 		float frequency;
 		item->screen->GetMode(width, height, colorSpace, frequency);
 		// The same placement as AddScreen(): a new mode on one screen
-		// moves the ones right of it (review, 28 Nov 2026).
-		if (i == 0)
-			item->frame.OffsetTo(0, 0);
-		else
-			item->frame.OffsetTo(frame.right + 1, 0);
-		item->frame.right = item->frame.left + width - 1;
-		item->frame.bottom = item->frame.top + height - 1;
+		// moves the ones right of it (review, 28 Nov 2026); a monitor
+		// plugged in or out comes or goes (round 10).
+		if (i == 0) {
+			item->frame.Set(0, 0, width - 1, height - 1);
+			placed.Set(item->frame);
+		} else {
+			item->frame = r5_place_further_screen(item->screen, placed,
+				frame, width, height);
+			if (!item->frame.IsValid())
+				continue;
+			placed.Include(item->frame);
+		}
 		frame = i == 0 ? item->frame : (frame | item->frame);
 		if (i > 0 && outputCount < HWInterface::kR5MaxOutputs
 			&& item->screen->HWInterface() != NULL
@@ -346,8 +396,14 @@ VirtualScreen::NextScreenID(int32 id, int32& next) const
 	for (int32 i = 0; i + 1 < fScreenList.CountItems(); i++) {
 		screen_item* item = fScreenList.ItemAt(i);
 		if (item->screen->ID() == id || (i == 0 && id == B_MAIN_SCREEN_ID.id)) {
-			next = fScreenList.ItemAt(i + 1)->screen->ID();
-			return true;
+			// Round 10: the next screen that is on the desktop.
+			for (int32 j = i + 1; j < fScreenList.CountItems(); j++) {
+				if (fScreenList.ItemAt(j)->frame.IsValid()) {
+					next = fScreenList.ItemAt(j)->screen->ID();
+					return true;
+				}
+			}
+			return false;
 		}
 	}
 	return false;
@@ -358,8 +414,10 @@ void
 VirtualScreen::GetScreenRegion(BRegion& region) const
 {
 	region.MakeEmpty();
-	for (int32 i = 0; i < fScreenList.CountItems(); i++)
-		region.Include(fScreenList.ItemAt(i)->frame);
+	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+		if (fScreenList.ItemAt(i)->frame.IsValid())
+			region.Include(fScreenList.ItemAt(i)->frame);
+	}
 }
 
 

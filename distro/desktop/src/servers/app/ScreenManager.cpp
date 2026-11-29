@@ -195,7 +195,14 @@ ScreenManager::ScreenChanged(Screen* screen)
 
 	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
 		screen_item* item = fScreenList.ItemAt(i);
-		if (item->screen.Get() == screen)
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+		// Round 10: a further screen announces hot plug from its own
+		// thread (R5OutputHWInterface); a screen nobody acquired has no
+		// owner to tell.
+		if (item->screen.Get() == screen && item->owner != NULL)
+// SPDX-SnippetEnd
 			item->owner->ScreenChanged(screen);
 	}
 }
@@ -228,6 +235,23 @@ ScreenManager::_ScanDrivers()
 	// radeon_hd settings say multi_screen true. The test output is a screen
 	// in memory, for a run without a second monitor.
 	if (fScreenList.CountItems() > 0 && r5_multi_screen_enabled()) {
+		// Round 10: the GPU's further heads (r5_display_outputs.h), one
+		// screen each, also while nothing is plugged in (hot plug).
+		::HWInterface* main = fScreenList.ItemAt(0)->screen->HWInterface();
+		r5_display_output_count_hook outputCount = main != NULL
+			? (r5_display_output_count_hook)main->R5AccelerantHook(
+				R5_DISPLAY_OUTPUT_COUNT)
+			: NULL;
+		uint32 heads = outputCount != NULL ? outputCount() : 0;
+		for (uint32 i = 0; i < heads; i++) {
+			R5OutputHWInterface* head = new(nothrow) R5OutputHWInterface(
+				main, i);
+			if (head != NULL)
+				head->SetScreenID(fScreenList.CountItems());
+			screen_item* item = head != NULL ? _AddHWInterface(head) : NULL;
+			syslog(LOG_INFO, "app_server: multi_screen: head %" B_PRIu32
+				" %s\n", i, item != NULL ? "added" : "not usable");
+		}
 		uint32 width;
 		uint32 height;
 		if (r5_multi_screen_test_output(&width, &height)) {

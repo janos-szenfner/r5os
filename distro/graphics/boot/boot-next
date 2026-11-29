@@ -533,9 +533,12 @@ fi
 
 # Display round 10 stick plan (docs/DISPLAY-DCN.md, round 10):
 # Boot 0 runs with defaults (no settings file): DMU open, step 1 only.
-# "boot-next dcn10" saves boot 0 and then runs 2 opt-in boots:
-#   boot 1: steps 2+3, HDMI: colour squares, then the R5 test frame
-#   boot 2: steps 2+3, DVI signalling (dcn_hdmi_signal false)
+# "boot-next dcn10" saves boot 0 and then runs 3 opt-in boots:
+#   boot 1: steps 2+3, HDMI: colour squares, then the R5 test frame (plane)
+#   boot 2: multi_screen: the desktop on the HDMI screen; unplug, plug in
+#           again, the Display page (name, mode, drag the screen below)
+#   boot 3: multi_screen, started without the HDMI cable: plug it in on the
+#           desktop; the place from boot 2 is kept
 # Then the settings file is removed. Saved in ~/dcn10/boot<n>.txt.
 if [ "$1" = dcn10 ] || { [ -z "$1" ] && [ -f "$file" ] \
 		&& grep -q '^dcn_r10_boot' "$file"; }; then
@@ -549,15 +552,18 @@ if [ "$1" = dcn10 ] || { [ -z "$1" ] && [ -f "$file" ] \
 			"$file" | head -n 1)
 		case $cur in
 		1) next=2 ;;
-		2) next=done ;;
+		2) next=3 ;;
+		3) next=done ;;
 		*)
 			echo "FAIL dcn10: unknown boot '$cur' in $file"
 			exit 1
 			;;
 		esac
 	fi
-	grep -E 'R5 dcn bisect|radeon_hd: dcn|CONFIG_MEMSIZE|last start step|GFX9 scratch|PSP first-pass|PSP green_sardine_dmcub|PSP DMUB' \
+	grep -E 'R5 dcn bisect|radeon_hd: dcn|CONFIG_MEMSIZE|last start step|GFX9 scratch|PSP first-pass|PSP green_sardine_dmcub|PSP DMUB|app_server: (multi_screen|screen)' \
 		"${R5_SYSLOG:-/var/log/syslog}" > "$d10/boot$cur.txt" 2>/dev/null
+	# The places the Display page stored in boot 2 go on to boot 3.
+	places=$(grep '^multi_screen_place ' "$file" 2>/dev/null)
 	echo "boot-next: saved $(wc -l < "$d10/boot$cur.txt") lines in" \
 		"$d10/boot$cur.txt"
 	rm -f "$file"
@@ -572,12 +578,18 @@ if [ "$1" = dcn10 ] || { [ -z "$1" ] && [ -f "$file" ] \
 		} > "$file"
 		;;
 	2)
-		label="steps 2+3, DVI signalling"
+		label="the desktop on the HDMI screen (multi_screen)"
 		{
-			echo "dcn_hdmi_modeset true"
-			echo "dcn_hdmi_signal false"
-			echo "dcn_hdmi_plane true"
+			echo "multi_screen true"
 			echo "dcn_r10_boot 2"
+		} > "$file"
+		;;
+	3)
+		label="multi_screen, start WITHOUT the HDMI cable, plug it in later"
+		{
+			echo "multi_screen true"
+			echo "dcn_r10_boot 3"
+			[ -n "$places" ] && echo "$places"
 		} > "$file"
 		;;
 	done)

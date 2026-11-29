@@ -512,7 +512,44 @@ After the replay and two frames: `plane after replay: hubpN cntl ... flip ... in
 
 ### Not changed
 
-Step 4 (app_server with two screens) stays off: `multi_screen` is false unless set, and no boot plan sets it. Settings does not see the second head.
+The GFX9 contracts. Without `multi_screen true` nothing of step 4 below runs, and with one screen app_server behaves as on `main`.
+
+## Round 10: the desktop on the HDMI screen, hot plug, the Display page (29 Nov 2026)
+
+Step 4 so far put a second screen in memory (`multi_screen_test_output`). Round 10 drives the real HDMI head from app_server. All of it is opt-in: `multi_screen true` in the radeon_hd settings. Without it the accelerant starts no head on its own unless `dcn_hdmi_modeset` asks (the boot test of rounds 2 to 9), and app_server has one screen.
+
+### The path
+
+| Layer | What it does |
+|---|---|
+| Accelerant (`hooks.cpp`, `dcn_display.cpp`) | Private hooks behind `get_accelerant_hook()` (`r5_display_outputs.h`, feature codes `0x52356f01` to `0x52356f05`): the number of outputs, an output's state (connector name, connected, EDID, modes), set a mode (starts the head with a buffer for app_server), off (stops the head), a generation that goes up on every change. An output exists for every HDMI/DVI connector, also while nothing is plugged in. |
+| Head (`dcn21_head.cpp`) | `head_start(state, edid, buffer)` starts steps 2+3 and hands back the plane's buffer (CPU address, pitch, size, `B_RGB32`); the buffer is kept and reused after a stop, so a copy that is still under way never writes to freed memory. `head_stop()` blanks both HUBPs and switches the head off. |
+| Hot plug (`dcn_display.cpp`, `dcn21_hotplug.cpp`) | A thread reads the HPD pin of every output every 500 ms. A rising edge reads the EDID again; a falling edge marks the output disconnected; both bump the generation. |
+| app_server (`ScreenManager.cpp`, `R5OutputHWInterface.*`) | With `multi_screen true` one `R5OutputHWInterface` per output, after the main screen. It polls the generation and the settings file every 500 ms and then calls `_NotifyScreenChanged()`, Haiku's own path to `Desktop::ScreenChanged()`, which sets the preferred mode again: that starts the head (plugged in) or calls the off hook (unplugged). Its front buffer is the head's plane. |
+| Desktop (`VirtualScreen.cpp`, `Desktop.cpp`) | A screen whose monitor is unplugged has no frame and is not part of the desktop, the pointer bounds or `BScreen::SetToNext()`. A further screen goes to the place stored for that monitor, else right of the desktop. Windows that are on no screen any more go to the nearest screen that is left (`Desktop::_R5RescueWindows()`). |
+| Settings, Display page (`DisplayModule.cpp`, `DisplayScreens.cpp`) | Lists the connected screens with the monitor's name. Clicking a screen gives its own resolution, colours and refresh (Apply and the 12 second check as before, on that screen). Dragging a further screen stores its place (`multi_screen_place <key> <x> <y>` in the radeon_hd settings, every other line kept); app_server picks it up within half a second. The page checks every second for a monitor plugged in or out. Revert puts back the mode of every screen and every place from when the page was opened. |
+
+The monitor key is vendor, product and serial from the EDID (`r5_monitor_key.h`, the same function in app_server and Settings), so a monitor keeps its place when it is plugged into another port.
+
+### Placement
+
+The main screen's frame buffer starts the desktop at (0, 0), so a further screen goes right of or below it (x and y at least 0). A stored place is used when it overlaps no other screen and touches one; otherwise the screen goes right of the desktop, top aligned. A drag that puts a screen left of or above the main screen is not stored; the tiles go back and the page says why.
+
+### Hot plug: polling, not the interrupt
+
+Linux uses the HPD interrupt and polls only where a connector has none. R5 polls every 500 ms. The HPD interrupt would come through the interrupt handler ring that the GFX9 interrupt contract fixes (`docs/GRAPHICS.md`); adding display sources there is a change of that contract and was not asked for. The poll reads one register per output and is the fallback Linux itself has.
+
+### air/OS
+
+Read again: `src/servers/app/DisplayLayout.{h,cpp}` and `src/preferences/screen/DisplayLayoutState.{h,cpp}`, all `Copyright 2026, Haiku, Inc.`, MIT. Taken as ideas, written fresh in R5's classes, no code copied: a key per monitor from the EDID (`MakeKey()`), a remembered place per monitor, a window that is left on no screen goes to the nearest one (`DisplayNearest()`), and screens that do not overlap and touch (`_Separate()` / `_Normalize()`; R5 refuses an overlapping place instead of moving it). Not taken: air/OS keeps one `Screen` for all monitors; R5 keeps Haiku's one `Screen` per output in one `VirtualScreen`. Because no code was copied, no notice is added to `THIRD_PARTY_NOTICES.md`.
+
+### Limits
+
+- Only the mode of the Linux trace, 1920 x 1080 at 60 Hz, is offered on the HDMI screen, and only when the EDID has it: step 3 replays the trace's plane for that mode.
+- A further screen goes right of or below the main screen, not left or above.
+- The place is stored in the radeon_hd settings of the account that runs Settings; app_server reads the administrator's. A standard account's drag is therefore not used.
+- DP over USB-C stays out (next section).
+- Not run on the 5625U yet. QEMU has no DCN GPU: there the accelerant has no outputs and app_server has one screen.
 
 ## DP over USB-C, next
 

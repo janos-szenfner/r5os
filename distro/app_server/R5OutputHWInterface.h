@@ -14,7 +14,11 @@
  * - the test output (`multi_screen_test_output <w>x<h>`): its front buffer
  *   is memory; it writes a PPM of what it shows to
  *   /tmp/r5-screen-<id>.ppm, so a QEMU run can check it;
- * - later, a display head of the GPU (DCN step 3), through the accelerant.
+ * - a display head of the GPU (round 10): its front buffer is the buffer
+ *   the head scans out (DCN step 3), from the accelerant's
+ *   r5_display_outputs.h hooks. It follows hot plug: a poll of the
+ *   accelerant's generation every 500 ms hands a change to
+ *   HWInterface::_NotifyScreenChanged(), Haiku's ScreenChanged path.
  */
 #ifndef R5_OUTPUT_HW_INTERFACE_H
 #define R5_OUTPUT_HW_INTERFACE_H
@@ -22,7 +26,11 @@
 
 #include "HWInterface.h"
 
+#include <r5_display_outputs.h>
+#include <Locker.h>
 
+
+class AccelerantBuffer;
 class MallocBuffer;
 
 
@@ -68,9 +76,21 @@ public:
 
 			void				SetScreenID(int32 id) { fScreenID = id; }
 
+	// Round 10: a display head of the accelerant of the main interface.
+								R5OutputHWInterface(HWInterface* main,
+									uint32 index);
+	virtual	bool				R5IsConnected() const;
+	virtual	void				R5MonitorKey(char* key, size_t size) const;
+			bool				IsHardware() const { return fHardware; }
+
 private:
 	static	status_t			_DumpThread(void* data);
 			void				_Dump();
+	static	status_t			_PollThread(void* data);
+			void				_Poll();
+			bool				_ReadInfo();
+			bool				_IsListed(const display_mode& mode) const;
+
 
 			MallocBuffer*		fFront;
 			display_mode		fMode;
@@ -78,6 +98,20 @@ private:
 			int32				fScreenID;
 			thread_id			fDumpThread;
 			sem_id				fQuitSem;
+			bool				fHardware;
+			uint32				fIndex;
+			r5_get_display_output_hook fGetOutput;
+			r5_set_display_output_mode_hook fSetOutputMode;
+			r5_display_output_off_hook fOutputOff;
+			r5_display_outputs_generation_hook fGeneration;
+			r5_display_output_info fInfo;
+	mutable	BLocker				fInfoLock;
+				// fInfo: the poll thread writes it, the Desktop reads it
+			uint32				fLastGeneration;
+			bigtime_t			fSettingsTime;
+			AccelerantBuffer*	fHardwareFront;
+			bool				fActive;
+			thread_id			fPollThread;
 };
 
 
@@ -85,6 +119,12 @@ private:
 // file the compositor and boot-next use).
 bool r5_multi_screen_enabled();
 bool r5_multi_screen_test_output(uint32* width, uint32* height);
+// Round 10: where the user put the screen of monitor key on the Display
+// page, relative to the main screen's top left (multi_screen_place <key>
+// <x> <y>); false when it was never placed.
+bool r5_multi_screen_place(const char* key, int32* x, int32* y);
+// Round 10: the settings file's change time, so a new placement is seen.
+bigtime_t r5_multi_screen_settings_time();
 
 
 #endif	// R5_OUTPUT_HW_INTERFACE_H

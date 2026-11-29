@@ -59,10 +59,21 @@ struct dcn_ops {
 	// Post-check_access DMUB state log + opt-in dmub_srv_hw_init
 	// (dcn_dmub_hw_init true).
 	void		(*dmub_hw_init)();
-	// Step 2 / Step 3: light the connector on a free pipe (opt-in).
+	// Step 2 / Step 3: light the connector on a free pipe (opt-in). With a
+	// buffer (round 10, app_server's second screen), step 3 always runs and
+	// the plane's buffer is returned; without, the settings decide.
 	status_t	(*head_start)(const dcn_connector_state* state,
-					const edid1_info* edid);
+					const edid1_info* edid,
+					struct r5_display_output_buffer* buffer);
+	// Round 10: switch the head of the last head_start() off again.
+	void		(*head_stop)();
+	// Round 10: the hot-plug detect of a probed connector, reads only and
+	// without a log line (polled every 500 ms).
+	bool		(*read_hpd)(const dcn_connector_state* state);
 };
+
+// Round 10: the accelerant hooks of r5_display_outputs.h (dcn_display.cpp).
+void* dcn_display_output_hook(uint32 feature);
 
 extern const dcn_ops gDcn21Ops;
 

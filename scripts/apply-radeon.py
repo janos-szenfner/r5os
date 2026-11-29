@@ -35,6 +35,7 @@ FILES = (
     "src/add-ons/accelerants/radeon_hd/dcn21_paths.cpp",
     "src/add-ons/accelerants/radeon_hd/dcn21_regs.h",
     "src/add-ons/accelerants/radeon_hd/dcn21_plane_1080p60.h",
+    "src/add-ons/accelerants/radeon_hd/hooks.cpp",
     "src/add-ons/accelerants/radeon_hd/bios.cpp",
     "src/add-ons/accelerants/radeon_hd/gfx9_compute.s",
     "src/add-ons/accelerants/radeon_hd/gfx9_compute_shader.h",
@@ -85,6 +86,9 @@ FILES = (
     "src/add-ons/kernel/drivers/graphics/radeon_hd/Jamfile",
     "src/add-ons/kernel/drivers/graphics/radeon_hd/radeon_hd_private.h",
     "headers/private/graphics/radeon_hd/radeon_hd.h",
+    # R5 display outputs for app_server (docs/DISPLAY-DCN.md, round 10)
+    "headers/private/graphics/r5_display_outputs.h",
+    "headers/private/graphics/r5_monitor_key.h",
     "src/bin/gfxinfo/Jamfile",
     "src/bin/gfxinfo/gfxinfo.cpp",
     "src/bin/r5gpuinfo/Jamfile",

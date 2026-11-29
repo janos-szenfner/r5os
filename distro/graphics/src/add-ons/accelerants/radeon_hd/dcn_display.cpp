@@ -18,6 +18,7 @@
 
 
 #include "dcn_display.h"
+#include <r5_display_outputs.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -488,6 +489,285 @@ dcn_find_ops()
 }
 
 
+// Round 10 (docs/DISPLAY-DCN.md, "Round 10: the desktop on the second
+// screen"): the outputs app_server can use as further screens
+// (r5_display_outputs.h). One per HDMI/DVI connector. "connected" follows
+// the HPD pin: a 500 ms poll (Linux drm_kms_helper_poll() is the fallback
+// for connectors without an HPD interrupt; R5 has no display interrupt
+// handler) reads the EDID again on a rising edge and bumps the generation.
+// Only modes the head can drive are listed: the plane of rounds 9 and 10 is
+// the trace's 1920x1080@60 (dcn21_plane_1080p60.h), so a monitor lists that
+// mode when its EDID has it, else no mode (and app_server leaves it out).
+struct dcn_output {
+	uint32						connector;
+	dcn_connector_state			state;
+	edid1_info					edid;
+	bool						connected;
+	bool						active;
+	display_mode				mode;
+	r5_display_output_buffer	buffer;
+};
+
+static const uint32 kMaxOutputs = 4;
+static dcn_output sOutputs[kMaxOutputs];
+static uint32 sOutputCount = 0;
+static int32 sOutputGeneration = 1;
+static const dcn_ops* sOps = NULL;
+static thread_id sPollThread = -1;
+
+
+static void
+dcn_output_add(uint32 connector, const dcn_connector_state& state,
+	const edid1_info& edid)
+{
+	if (sOutputCount >= kMaxOutputs)
+		return;
+	dcn_output& output = sOutputs[sOutputCount++];
+	memset(&output, 0, sizeof(output));
+	output.connector = connector;
+	output.state = state;
+	output.edid = edid;
+	output.connected = state.edidFound && state.hpdHigh;
+}
+
+
+// The display_mode of an EDID detailed timing (the timing that
+// dcn_timing_from_edid() hands the head), B_RGB32.
+static void
+dcn_mode_from_timing(const dcn_timing& t, display_mode* mode)
+{
+	memset(mode, 0, sizeof(*mode));
+	mode->timing.pixel_clock = t.pixelKHz;
+	mode->timing.h_display = t.hActive;
+	mode->timing.h_sync_start = t.hActive + t.hFrontPorch;
+	mode->timing.h_sync_end = t.hActive + t.hFrontPorch + t.hSync;
+	mode->timing.h_total = t.hTotal;
+	mode->timing.v_display = t.vActive;
+	mode->timing.v_sync_start = t.vActive + t.vFrontPorch;
+	mode->timing.v_sync_end = t.vActive + t.vFrontPorch + t.vSync;
+	mode->timing.v_total = t.vTotal;
+	mode->timing.flags = (t.hPositive ? B_POSITIVE_HSYNC : 0)
+		| (t.vPositive ? B_POSITIVE_VSYNC : 0);
+	mode->space = B_RGB32;
+	mode->virtual_width = t.hActive;
+	mode->virtual_height = t.vActive;
+	mode->flags = B_8_BIT_DAC;
+}
+
+
+// The head drives the trace mode (see above); the EDID must offer it.
+static bool
+dcn_output_mode(const dcn_output& output, display_mode* mode)
+{
+	if (!output.connected)
+		return false;
+	dcn_timing t;
+	if (!dcn_timing_from_edid(&output.edid, 600000, &t))
+		return false;
+	if (t.pixelKHz != 148500 || t.hActive != 1920 || t.vActive != 1080
+		|| t.hTotal != 2200 || t.vTotal != 1125)
+		return false;
+	dcn_mode_from_timing(t, mode);
+	return true;
+}
+
+
+void dcn_display_probe();
+
+
+static uint32
+dcn_output_count()
+{
+	// The probe runs once per accelerant; app_server may ask before the
+	// first mode set has run it.
+	dcn_display_probe();
+	return sOutputCount;
+}
+
+
+static status_t
+dcn_get_output(uint32 index, r5_display_output_info* info)
+{
+	if (info == NULL)
+		return B_BAD_VALUE;
+	pthread_mutex_lock(&sDcnLock);
+	if (index >= sOutputCount) {
+		pthread_mutex_unlock(&sDcnLock);
+		return B_BAD_INDEX;
+	}
+	const dcn_output& output = sOutputs[index];
+	memset(info, 0, sizeof(*info));
+	info->index = index;
+	connector_info* connector = gConnector[output.connector];
+	uint32 type = connector != NULL ? connector->type : 0;
+	snprintf(info->connector, sizeof(info->connector), "%s-%" B_PRIu32,
+		type == VIDEO_CONNECTOR_DVID || type == VIDEO_CONNECTOR_DVII
+			? "DVI-D" : "HDMI-A", index + 1);
+	info->connected = output.connected;
+	info->active = output.active;
+	info->hasEdid = output.connected && output.state.edidFound;
+	if (info->hasEdid)
+		info->edid = output.edid;
+	display_mode mode;
+	if (dcn_output_mode(output, &mode)) {
+		info->modes[0] = mode;
+		info->modeCount = 1;
+	}
+	pthread_mutex_unlock(&sDcnLock);
+	return B_OK;
+}
+
+
+static bool
+dcn_same_timing(const display_mode& a, const display_mode& b)
+{
+	return a.timing.pixel_clock == b.timing.pixel_clock
+		&& a.timing.h_display == b.timing.h_display
+		&& a.timing.v_display == b.timing.v_display
+		&& a.timing.h_total == b.timing.h_total
+		&& a.timing.v_total == b.timing.v_total;
+}
+
+
+static status_t
+dcn_set_output_mode(uint32 index, const display_mode* mode,
+	r5_display_output_buffer* buffer)
+{
+	if (mode == NULL || buffer == NULL)
+		return B_BAD_VALUE;
+	pthread_mutex_lock(&sDcnLock);
+	status_t status = B_OK;
+	display_mode supported;
+	if (index >= sOutputCount || sOps == NULL || dcn_is_off())
+		status = B_NOT_ALLOWED;
+	else if (!dcn_output_mode(sOutputs[index], &supported)
+		|| !dcn_same_timing(supported, *mode))
+		status = B_BAD_VALUE;
+	else if (!dcn_marker_arm("head"))
+		status = B_ERROR;
+	else {
+		dcn_output& output = sOutputs[index];
+		status = sOps->head_start(&output.state, &output.edid,
+			&output.buffer);
+		dcn_marker_clear();
+		if (status == B_OK) {
+			output.active = true;
+			output.mode = supported;
+			*buffer = output.buffer;
+			atomic_add(&sOutputGeneration, 1);
+			dcn_settle_start();
+		} else
+			dcn_switch_off("the second screen did not start");
+	}
+	pthread_mutex_unlock(&sDcnLock);
+	DCNLOG("output %" B_PRIu32 " set mode: %s\n", index, strerror(status));
+	return status;
+}
+
+
+static status_t
+dcn_output_off(uint32 index)
+{
+	pthread_mutex_lock(&sDcnLock);
+	status_t status = B_OK;
+	if (index >= sOutputCount || sOps == NULL)
+		status = B_BAD_INDEX;
+	else if (sOutputs[index].active) {
+		if (dcn_marker_arm("head-stop")) {
+			sOps->head_stop();
+			dcn_marker_clear();
+		}
+		sOutputs[index].active = false;
+		atomic_add(&sOutputGeneration, 1);
+	}
+	pthread_mutex_unlock(&sDcnLock);
+	DCNLOG("output %" B_PRIu32 " off: %s\n", index, strerror(status));
+	return status;
+}
+
+
+static uint32
+dcn_outputs_generation()
+{
+	return (uint32)atomic_get(&sOutputGeneration);
+}
+
+
+// The HPD poll. On a rising edge the connector is probed again (EDID); on a
+// falling edge the output is disconnected. app_server then starts the head
+// or stops it (R5_DISPLAY_OUTPUT_OFF).
+static status_t
+dcn_output_poll_thread(void*)
+{
+	while (true) {
+		snooze(500000);
+		pthread_mutex_lock(&sDcnLock);
+		for (uint32 i = 0; i < sOutputCount && !dcn_is_off(); i++) {
+			dcn_output& output = sOutputs[i];
+			bool high = sOps->read_hpd(&output.state);
+			if (high == output.connected)
+				continue;
+			if (high) {
+				const dcn_records& records = sRecords[output.connector];
+				edid1_info edid;
+				memset(&edid, 0, sizeof(edid));
+				dcn_connector_state state;
+				memset(&state, 0, sizeof(state));
+				if (sOps->probe_connector(output.connector, records.hasI2c,
+						records.i2cId, records.hasHpd, records.hpdPin, &state,
+						&edid) != B_OK || !state.edidFound) {
+					// No EDID yet (a cable half in): the next poll tries again.
+					continue;
+				}
+				output.state = state;
+				output.edid = edid;
+				output.connected = true;
+				dcn_log_edid(output.connector, &edid);
+			} else
+				output.connected = false;
+			atomic_add(&sOutputGeneration, 1);
+			DCNLOG("output %" B_PRIu32 " hot plug: %s\n", i,
+				output.connected ? "connected" : "disconnected");
+		}
+		pthread_mutex_unlock(&sDcnLock);
+	}
+	return B_OK;
+}
+
+
+static void
+dcn_output_poll_start()
+{
+	if (sPollThread >= 0)
+		return;
+	sPollThread = spawn_thread(dcn_output_poll_thread, "dcn hot plug",
+		B_LOW_PRIORITY, NULL);
+	if (sPollThread >= 0)
+		resume_thread(sPollThread);
+	DCNLOG("hot plug poll: %s\n", sPollThread >= 0 ? "every 500 ms"
+		: "could not start");
+}
+
+
+void*
+dcn_display_output_hook(uint32 feature)
+{
+	switch (feature) {
+		case R5_DISPLAY_OUTPUT_COUNT:
+			return (void*)dcn_output_count;
+		case R5_GET_DISPLAY_OUTPUT:
+			return (void*)dcn_get_output;
+		case R5_SET_DISPLAY_OUTPUT_MODE:
+			return (void*)dcn_set_output_mode;
+		case R5_DISPLAY_OUTPUT_OFF:
+			return (void*)dcn_output_off;
+		case R5_DISPLAY_OUTPUTS_GENERATION:
+			return (void*)dcn_outputs_generation;
+	}
+	return NULL;
+}
+
+
 static void
 dcn_probe_locked()
 {
@@ -607,22 +887,32 @@ dcn_probe_locked()
 			dcn_switch_off("hotplug probe failed");
 			break;
 		}
+		// Round 10: every HDMI/DVI connector is an output for app_server,
+		// also while nothing is plugged in (hot plug).
+		dcn_output_add(id, state, edid);
 		if (!state.edidFound)
 			continue;
 		dcn_log_edid(id, &edid);
 
-		if (started || !dcn_setting("dcn_hdmi_modeset", false))
+		// With multi_screen app_server starts the head (as its second
+		// screen); dcn_hdmi_modeset alone is the boot test of rounds 2-9.
+		if (started || !dcn_setting("dcn_hdmi_modeset", false)
+			|| dcn_setting("multi_screen", false))
 			continue;
 		started = true;
 		if (!dcn_marker_arm("head"))
 			break;
-		status = ops->head_start(&state, &edid);
+		status = ops->head_start(&state, &edid, NULL);
 		dcn_marker_clear();
 		if (status != B_OK)
 			dcn_switch_off("the HDMI head did not start");
 		else
 			dcn_settle_start();
 	}
+	sOps = ops;
+	if (sOutputCount > 0 && dcn_setting("multi_screen", false)
+		&& !dcn_is_off())
+		dcn_output_poll_start();
 	if (found == 0 && dpFound == 0)
 		DCNLOG("no HDMI, DVI or DP connector in the VBIOS\n");
 	else if (found == 0)

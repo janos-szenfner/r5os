@@ -4662,6 +4662,7 @@ Desktop::_ScreenChanged(Screen* screen)
 		}
 		dirty = fScreenRegion;
 		gInputManager->UpdateScreenBounds(desktopFrame);
+		_R5RescueWindows();
 	}
 // SPDX-SnippetEnd
 
@@ -4694,9 +4695,11 @@ Desktop::_ScreenChanged(Screen* screen)
 // SPDX-SnippetCopyrightText: 2026 R5OS Contributors
 // SPDX-License-Identifier: MIT
 	BRect screenFrame = screen->Frame();
-	// Step 4: that screen's place on the desktop.
+	// Step 4: that screen's place on the desktop. Round 10: an unplugged
+	// screen has none, its windows were moved by _R5RescueWindows().
 	fVirtualScreen.ScreenFrameByID(screen->ID(), screenFrame);
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+	for (Window* window = fAllWindows.FirstWindow();
+			window != NULL && screenFrame.IsValid();
 			window = window->NextWindow(kAllWindowList)) {
 		if (window->Screen() != screen || window->IsHidden()
 			|| !window->IsNormal())
@@ -4763,6 +4766,66 @@ Desktop::_ActivateApp(team_id team)
 	// therefore call ActivateWindow() without holding the window lock.
 	return B_BAD_VALUE;
 }
+
+
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+/*!	Round 10 (docs/DISPLAY-DCN.md): a window that is on no screen any more,
+	because its monitor was unplugged, goes to the nearest screen that is
+	left, inside it where it fits (the idea of air/OS DisplayNearest()).
+	The caller holds fWindowLock for writing and has updated fScreenRegion.
+*/
+void
+Desktop::_R5RescueWindows()
+{
+	BRect frames[HWInterface::kR5MaxOutputs + 1];
+	int32 count = 0;
+	{
+		AutoReadLocker _(fScreenLock);
+		for (int32 i = 0; i < fVirtualScreen.CountScreens()
+				&& count < HWInterface::kR5MaxOutputs + 1; i++) {
+			BRect frame = fVirtualScreen.ScreenFrameAt(i);
+			if (frame.IsValid())
+				frames[count++] = frame;
+		}
+	}
+	if (count == 0)
+		return;
+
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		if (window->IsHidden() || !window->IsNormal())
+			continue;
+		BRect frame = window->Frame();
+		if (fScreenRegion.Intersects(frame))
+			continue;
+
+		BPoint center((frame.left + frame.right) / 2,
+			(frame.top + frame.bottom) / 2);
+		int32 best = 0;
+		float bestDistance = -1;
+		for (int32 i = 0; i < count; i++) {
+			float dx = center.x < frames[i].left ? frames[i].left - center.x
+				: center.x > frames[i].right ? center.x - frames[i].right : 0;
+			float dy = center.y < frames[i].top ? frames[i].top - center.y
+				: center.y > frames[i].bottom ? center.y - frames[i].bottom : 0;
+			float distance = dx * dx + dy * dy;
+			if (bestDistance < 0 || distance < bestDistance) {
+				bestDistance = distance;
+				best = i;
+			}
+		}
+
+		const BRect& target = frames[best];
+		float x = min_c(frame.left, target.right - frame.Width());
+		float y = min_c(frame.top, target.bottom - frame.Height());
+		x = max_c(x, target.left);
+		y = max_c(y, target.top);
+		window->MoveBy((int32)(x - frame.left), (int32)(y - frame.top));
+	}
+}
+// SPDX-SnippetEnd
 
 
 void

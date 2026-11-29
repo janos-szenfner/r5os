@@ -8,6 +8,19 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-29 - Display: round 10b, the desktop on the HDMI screen, hot plug, and the Display page (opt-in)
+
+- Problem: step 4 only had a second screen in memory; the real HDMI head was a boot test the desktop did not use, a monitor plugged in or out was not seen, and the Display page showed one screen.
+- Change (all behind `multi_screen true` in the radeon_hd settings; without it, and with one screen, app_server and Settings behave as on `main`):
+  - accelerant: private hooks behind `get_accelerant_hook()` (`r5_display_outputs.h`, new; `hooks.cpp` copied from Haiku with one R5 snippet): outputs, their state and EDID, set mode (starts the head with a buffer for app_server), off (stops the head), a generation; one output per HDMI/DVI connector, also while unplugged; an HPD poll every 500 ms reads the EDID again on plug-in;
+  - head: `head_start()` hands back the plane's buffer and keeps it for the next start; `head_stop()` blanks both HUBPs and switches the head off;
+  - app_server: `ScreenManager` makes one `R5OutputHWInterface` per output; it polls the generation and the settings and goes through Haiku's `_NotifyScreenChanged()` to `Desktop::ScreenChanged()`; `VirtualScreen` leaves an unplugged screen out and puts a further screen at the place stored for its monitor (else right of the desktop); `Desktop::_R5RescueWindows()` moves windows that are on no screen any more to the nearest one;
+  - Settings, Display: only connected screens, with the monitor's name; the clicked screen's own modes; dragging a further screen stores `multi_screen_place <key> <x> <y>` (key from the EDID, `r5_monitor_key.h`, the same in app_server and Settings); a check every second for plug and unplug; Revert puts back every screen's mode and place;
+  - air/OS `DisplayLayout` read again (MIT, Haiku Inc.): ideas only (key per monitor, remembered place, window to the nearest display, no overlap), no code copied.
+- `boot-next dcn10` now: boot 1 the plane, boot 2 the desktop on HDMI with unplug, replug and the Display page, boot 3 a start without the cable and plug-in on the desktop at the stored place. Replaces the DVI boot of 10a.
+- Limits: HDMI offers only 1920 x 1080 at 60 Hz (the trace's plane); a further screen goes right of or below the main screen; hot plug is polled, not the HPD interrupt (that would change the GFX9 interrupt contract); the place is stored for the administrator only (app_server reads that account's settings); DP over USB-C stays out. Not run on the 5625U.
+- Tested: three `scripts/build-locked.sh` runs; the first two failed on my own mistakes (`edid.h` is not on the include path of `servers/app`, now `<common/edid.h>`; member order against the constructors, `-Werror=reorder`; a `status_t` split from its function in `dcn21_head.cpp`); the third: `jam_exit=0`, `mesa_exit=0`, one `-Wformat-truncation` warning in `dcn_display.cpp` (connector name, harmless). QEMU/KVM with OVMF, this build's `haiku_loader.efi` and a private image copy: app_server up, the screen drawn (43 227 of 43 241 sampled pixels not black), no crash; QEMU has no DCN GPU, so there the accelerant has no outputs and app_server has one screen (the unchanged path). `boot-next dcn10` host test: boots 1, 2, 3 written as planned, a `multi_screen_place` line carried from boot 2 to boot 3, then the file removed. Not tested: everything with a real HDMI monitor (head start from app_server, hot plug, the Display page with two screens, window rescue); `multi_screen` with the memory test output was not run in QEMU this round.
+
 ## 2026-11-29 - Display: round 10, the HDMI plane gets the HUBBUB system context Linux sets at dc init
 
 - Round 9 stick (5625U): HDMI shows a picture: colour squares with HDMI and with DVI signalling, `chain ok`, no crash. The plane (step 3) replayed its 802 writes, but the monitor showed no test frame.
@@ -19,8 +32,8 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
   - SMU: DCFCLK `0x08` 400 MHz, deep sleep DCFCLK `0x09` 11 MHz (Linux's values); DISPCLK/DPPCLK stay at least 720 MHz on purpose (R5's panel runs on one pipe, Linux's on two);
   - the test frame is opaque, and the CPU writes are read back and fenced before the plane starts;
   - read-back after the plane: HUBP control (underflow, blank, timeout), flip control, the address in use, read-line status, MPCC status, OTG pipe update, OPP pipe; underflow cleared and checked again.
-- `boot-next dcn10`: boot 1 steps 2+3 HDMI, boot 2 steps 2+3 DVI.
-- Not changed: step 4 stays off (`multi_screen` false); the GFX9 contracts.
+- `boot-next dcn10`: replaced in round 10b (next entry above).
+- Not changed: the GFX9 contracts.
 - Tested: see below.
 - Limits: not run on the 5625U. That the frame-buffer range caused the black plane is the most likely explanation, not a proven one; the `dchub before:` line on the stick shows the firmware's values.
 

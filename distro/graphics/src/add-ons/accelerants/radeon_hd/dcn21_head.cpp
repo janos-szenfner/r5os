@@ -58,6 +58,7 @@
 
 
 #include "dcn_display.h"
+#include <r5_display_outputs.h>
 
 #include <string.h>
 
@@ -200,6 +201,9 @@ struct dcn21_head {
 	bool		beConnected;
 	bool		phyOn;
 	bool		planeOn;
+	// Round 10: the plane's buffer (CPU view in this team), for app_server.
+	uint8*		planeCpu;
+	uint32		planePitchBytes;
 };
 
 
@@ -1269,7 +1273,25 @@ dcn21_enable_real_plane(dcn21_head& head)
 	uint64 bytes = pitchBytes * height;
 	uint64 vramOffset = 0;
 	uint8* cpu = NULL;
-	status_t alloc = radeon_vram_alloc(bytes, 4096, &vramOffset, &cpu);
+	// Round 10: one buffer for the head, kept across stop and start (an
+	// unplug and a plug in again, or a new mode of the same size).
+	static uint8* sPlaneCpu = NULL;
+	static uint64 sPlaneOffset = 0;
+	static uint64 sPlaneBytes = 0;
+	status_t alloc = B_OK;
+	if (sPlaneCpu != NULL && sPlaneBytes >= bytes) {
+		cpu = sPlaneCpu;
+		vramOffset = sPlaneOffset;
+	} else {
+		alloc = radeon_vram_alloc(bytes, 4096, &vramOffset, &cpu);
+		if (alloc == B_OK && cpu != NULL) {
+			sPlaneCpu = cpu;
+			sPlaneOffset = vramOffset;
+			sPlaneBytes = bytes;
+		}
+	}
+	head.planeCpu = cpu;
+	head.planePitchBytes = (uint32)pitchBytes;
 	if (alloc != B_OK || cpu == NULL) {
 		HEADLOG("plane vram alloc %" B_PRIu64 " bytes failed: %s\n", bytes,
 			strerror(alloc));
@@ -1420,7 +1442,8 @@ dcn21_dmub_hw_init()
 	// Round 9: step 2 needs the DMCUB (the VBIOS tables run there), so it
 	// starts with dcn_hdmi_modeset too, as amdgpu_dm always starts it.
 	if (!dcn_setting("dcn_dmub_hw_init", false)
-		&& !dcn_setting("dcn_hdmi_modeset", false))
+		&& !dcn_setting("dcn_hdmi_modeset", false)
+		&& !dcn_setting("multi_screen", false))
 		return;
 	if (cntl == 0xffffffff || (cntl & DCN21_DMCUB_ENABLE) != 0) {
 		HEADLOG("dmub_hw_init: not started (cntl 0x%08" B_PRIx32
@@ -1689,8 +1712,57 @@ dcn21_dpms_on(dcn21_head& head)
 }
 
 
+// Round 10: the head of the last start, for dcn21_head_stop().
+static dcn21_head sHead;
+static bool sHeadOn = false;
+
+void dcn21_head_stop();
+
+
 status_t
-dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
+dcn21_head_start_internal(const dcn_connector_state* state,
+	const edid1_info* edid, r5_display_output_buffer* buffer);
+
+
+status_t
+dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid,
+	r5_display_output_buffer* buffer)
+{
+	if (sHeadOn)
+		dcn21_head_stop();
+	return dcn21_head_start_internal(state, edid, buffer);
+}
+
+
+// Round 10: stop the head app_server started (unplug, or a new mode): the
+// two HUBPs blank (the plane), then dcn21_head_off() turns the PHY, the
+// back end, the OTG, the DPG, the clocks and the PLL off in reverse order.
+void
+dcn21_head_stop()
+{
+	if (!sHeadOn)
+		return;
+	sAccessLost = false;
+	dcn_step("stop");
+	if (sHead.planeOn) {
+		for (uint32 p = 0; p < 2; p++) {
+			uint32 reg = DCN21_HUBP1_DCHUBP_CNTL_BYTES
+				+ p * DCN21_HUBP_PIPE_BYTES;
+			uint32 cntl = Read32(OUT, reg);
+			if (cntl != 0xffffffff)
+				Write32(OUT, reg, cntl | DCN21_HUBP_BLANK_EN);
+		}
+	}
+	dcn21_head_off(sHead);
+	sHeadOn = false;
+	HEADLOG("head stopped (otg%" B_PRIu32 " dig%" B_PRIu32 ")\n", sHead.otg,
+		sHead.dig);
+}
+
+
+status_t
+dcn21_head_start_internal(const dcn_connector_state* state,
+	const edid1_info* edid, r5_display_output_buffer* buffer)
 {
 	if (state == NULL || edid == NULL
 		|| state->connector >= ATOM_MAX_SUPPORTED_DEVICE)
@@ -1707,7 +1779,7 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 	head.hdmiAvi = dcn_setting("dcn_hdmi_avi", head.hdmiSignal);
 	head.hdmiLimited = dcn_setting("dcn_hdmi_limited_range", false);
 	head.hdmiScramble = dcn_setting("dcn_hdmi_scrambling", false);
-	head.realPlane = dcn_setting("dcn_hdmi_plane", false);
+	head.realPlane = buffer != NULL || dcn_setting("dcn_hdmi_plane", false);
 	head.ddcPad = state->ddcPad;
 	sAccessLost = false;
 
@@ -1895,5 +1967,17 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 		dcn21_read_seg1(DCN21_OTG_PIXEL_RATE_CNTL + head.otg * 4), head.dig,
 		dcn21_read(DCN21_DIG_FE_CNTL + dig), dcn21_read(DCN21_DIG_BE_CNTL + dig),
 		dcn21_read(DCN21_DPG_CONTROL + opp));
+	sHead = head;
+	sHeadOn = true;
+	if (buffer != NULL) {
+		// app_server draws the desktop into the plane.
+		if (!head.planeOn || head.planeCpu == NULL)
+			return B_ERROR;
+		buffer->bits = head.planeCpu;
+		buffer->bytesPerRow = head.planePitchBytes;
+		buffer->width = head.timing.hActive;
+		buffer->height = head.timing.vActive;
+		buffer->space = B_RGB32;
+	}
 	return B_OK;
 }

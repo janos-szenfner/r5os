@@ -26,6 +26,7 @@
 
 
 #include "dcn_display.h"
+#include <r5_display_outputs.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -459,7 +460,33 @@ dcn21_check_access(char* why, size_t whySize)
 status_t dcn21_probe_path(const char* name);
 void dcn21_dmub_hw_init();
 status_t dcn21_head_start(const dcn_connector_state* state,
-	const edid1_info* edid);
+	const edid1_info* edid, r5_display_output_buffer* buffer);
+void dcn21_head_stop();
+
+
+// Round 10: the same HPD reads as dcn21_probe_connector(), without logging
+// (the accelerant polls them every 500 ms for hot plug).
+static bool
+dcn21_read_hpd(const dcn_connector_state* state)
+{
+	if (state == NULL || state->hpd < 0
+		|| (uint32)state->hpd >= B_COUNT_OF(kHpdMasks))
+		return false;
+	uint32 y = dcn21_read(DCN21_GPIO_HPD_Y);
+	bool pin = !dcn21_all_ones(y) && (y & kHpdMasks[state->hpd]) != 0;
+	bool sense = false;
+	if ((uint32)state->hpd < DCN21_HPD_BLOCKS) {
+		uint32 block = (uint32)state->hpd * DCN21_HPD_STRIDE;
+		uint32 control = dcn21_read(DCN21_HPD0_CONTROL + block);
+		uint32 status = dcn21_read(DCN21_HPD0_INT_STATUS + block);
+		if (!dcn21_all_ones(control) && (control & DCN21_HPD_EN) != 0
+			&& !dcn21_all_ones(status)) {
+			sense = (status & (DCN21_HPD_SENSE | DCN21_HPD_SENSE_DELAYED))
+				!= 0;
+		}
+	}
+	return sense || pin;
+}
 
 
 const dcn_ops gDcn21Ops = {
@@ -470,4 +497,6 @@ const dcn_ops gDcn21Ops = {
 	dcn21_probe_path,
 	dcn21_dmub_hw_init,
 	dcn21_head_start,
+	dcn21_head_stop,
+	dcn21_read_hpd,
 };
