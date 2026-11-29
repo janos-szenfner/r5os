@@ -53,11 +53,14 @@ static uint32 sBootOptions;
 // SPDX-SnippetBegin
 // SPDX-SnippetCopyrightText: 2026 R5OS Contributors
 // SPDX-License-Identifier: MIT
-// R5-DCN-BISECT (docs/DISPLAY-DCN.md, round 7): is the display block of a
-// DCN 2.1 GPU readable at each loader step? Reads only. The samples are
-// kept and printed again just before the kernel starts, because the first
-// ones are taken before the loader's syslog buffer exists.
+// R5-DCN-BISECT (docs/DISPLAY-DCN.md, rounds 7 and 8): is the display block
+// of a DCN 2.1 GPU readable at each loader step? Reads only. Since round 8
+// only with "dcn_bisect true" in the radeon_hd settings, so only at the
+// points after the loader read the settings (the GOP mode set and before
+// the kernel). The samples are printed just before the kernel starts.
 #if defined(__x86_64__)
+#include <os/drivers/driver_settings.h>
+	// explicit: the loader finds boot/driver_settings.h first
 #include <r5_dcn_bisect.h>
 
 struct r5_loader_dcn_point {
@@ -82,6 +85,17 @@ r5_loader_dcn_bisect(const char* where)
 	if (sDcnState < 0)
 		return;
 	if (sDcnState == 0) {
+		// The settings are loaded before the GOP mode set (loader main()).
+		if (gKernelArgs.driver_settings == NULL)
+			return;
+		void* handle = load_driver_settings("radeon_hd");
+		bool on = get_driver_boolean_parameter(handle, "dcn_bisect", false,
+			true);
+		unload_driver_settings(handle);
+		if (!on) {
+			sDcnState = -1;
+			return;
+		}
 		if (!r5_dcn_bisect_find(&sDcnBus, &sDcnDevice)) {
 			sDcnState = -1;
 			return;
@@ -329,19 +343,9 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 	kBootServices = systemTable->BootServices;
 	kRuntimeServices = systemTable->RuntimeServices;
 
-	// SPDX-SnippetBegin
-	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
-	// SPDX-License-Identifier: MIT
-	r5_loader_dcn_bisect("start");
-	// SPDX-SnippetEnd
 	call_ctors();
 
 	console_init();
-	// SPDX-SnippetBegin
-	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
-	// SPDX-License-Identifier: MIT
-	r5_loader_dcn_bisect("after text console");
-	// SPDX-SnippetEnd
 	serial_init();
 	serial_enable();
 
@@ -358,11 +362,6 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 	timer_init();
 	smp_init();
 
-	// SPDX-SnippetBegin
-	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
-	// SPDX-License-Identifier: MIT
-	r5_loader_dcn_bisect("before main");
-	// SPDX-SnippetEnd
 	main(&args);
 
 	return EFI_SUCCESS;

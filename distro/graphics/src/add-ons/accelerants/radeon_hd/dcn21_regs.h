@@ -259,6 +259,8 @@
 #define DCN21_DENTIST_DISPCLK_CNTL		0x0064u
 #define DCN21_OTG_PIXEL_RATE_CNTL		0x0080u	// stride 4
 #define DCN21_PHYPLLA_PIXCLK_RESYNC_CNTL	0x0040u
+// PHYPLLB 0x0041, C 0x0042, D 0x0043, E 0x004c (dcn_2_1_0_offset.h).
+#define DCN21_PHYPLL_PIXCLK_RESYNC_CNTL(n)	((n) < 4 ? 0x0040u + (n) : 0x004cu)
 #define DCN21_PHYPLL_DCCG_DEEP_COLOR_CNTL_MASK	0x30u
 
 // DMCUB (dcn_2_1_0_offset.h, dmub_dcn21.c).

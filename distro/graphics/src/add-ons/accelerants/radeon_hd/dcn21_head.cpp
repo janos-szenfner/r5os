@@ -82,6 +82,11 @@ static const int kTableTransmitterControl = 76;
 
 // atomfirmware.h and atombios.h values.
 static const uint8 kAtomComboPhyPll0 = 20;			// ATOM_COMBOPHY_PLL0
+// Round 8: a TMDS stream uses the PLL of its own PHY, ATOM_COMBOPHY_PLL0
+// + n for PHY n (atomfirmware.h, PLL0 20 to PLL5 25; dcn21_resource.c
+// clock_sources[PLLn] = clk_src_regs[n], PHYPLL A to E). PLL0 is PHY A,
+// the eDP panel's PHY, and the DP DTO the panel runs on reuses PHYPLLA's
+// registers. The 5625U mmiotrace programs PHYPLLB for HDMI-A-1.
 static const uint8 kAtomCrtcInvalid = 0xff;			// ATOM_CRTC_INVALID
 // PIXEL_CLOCK_V7_MISC_FORCE_PROG_PPLL (dce110_clock_source_power_down sets
 // FORCE_PROGRAMMING_OF_PLL).
@@ -171,6 +176,7 @@ static_assert(sizeof(dcn21_dig_transmitter_control_v1_6) == 16,
 struct dcn21_head {
 	uint32		otg;		// instance 0..3; OPP, DPG and FMT use the same
 	uint32		dig;		// instance 0..4 = transmitter = PHY
+	uint32		pll;		// COMBOPHY PLL index = PHY (round 8)
 	int32		hpd;		// 0-based
 	uint8		encoderObject;
 	uint8		connectorObject;
@@ -377,12 +383,13 @@ dcn21_head_off(const dcn21_head& head)
 	if (head.pixelClockOn) {
 		dcn21_set_pixel_clock_v1_7 clock;
 		memset(&clock, 0, sizeof(clock));
-		clock.pll_id = kAtomComboPhyPll0;
+		clock.pll_id = (uint8)(kAtomComboPhyPll0 + head.pll);
 		clock.crtc_id = kAtomCrtcInvalid;
 		clock.miscinfo = kPixelClockForceProgPpll;
 		status_t status = dcn21_run_table(kTableSetPixelClock, &clock,
 			sizeof(clock));
-		HEADLOG("pll combophy0 off: %s\n", strerror(status));
+		HEADLOG("pll combophy%" B_PRIu32 " off: %s\n", head.pll,
+			strerror(status));
 	}
 	HEADLOG("otg%" B_PRIu32 " off\n", head.otg);
 }
@@ -467,6 +474,7 @@ dcn21_enable_stream_timing(dcn21_head& head)
 
 	// set_pixel_rate_div: dccg21_funcs has none.
 
+	dcn_step("otg-clocks");	// round 8
 	// optc1_enable_optc_clock(true).
 	dcn21_update(DCN21_OPTC_INPUT_CLOCK_CONTROL + odm,
 		DCN21_OPTC_INPUT_CLK_EN | DCN21_OPTC_INPUT_CLK_GATE_DIS,
@@ -484,12 +492,13 @@ dcn21_enable_stream_timing(dcn21_head& head)
 	if (!optcOn || !otgOn)
 		return B_TIMED_OUT;
 
+	dcn_step("setpixelclock");	// round 8
 	// program_pix_clk: dcn20_program_pix_clk() -> dce112_program_pix_clk():
 	// SET_XTALIN_REF_SRC (0) for a PLL, no spread spectrum change on DCN.
 	dcn21_set_pixel_clock_v1_7 clock;
 	memset(&clock, 0, sizeof(clock));
 	clock.pixclk_100hz = t.pixelKHz * 10;
-	clock.pll_id = kAtomComboPhyPll0;
+	clock.pll_id = (uint8)(kAtomComboPhyPll0 + head.pll);
 	clock.encoderobjid = head.encoderObject;
 	clock.encoder_mode = head.hdmiSignal ? kAtomEncoderModeHdmi
 		: kAtomEncoderModeDvi;
@@ -501,11 +510,13 @@ dcn21_enable_stream_timing(dcn21_head& head)
 		strerror(status), dcn21_read_seg1(DCN21_OTG_PIXEL_RATE_CNTL + o * 4));
 	if (status != B_OK)
 		return status;
-	// dce112_program_pixel_clk_resync(): not HDMI, so deep colour 0. PLL0
-	// is PHYPLLA (clk_src_regs[0] in dcn21_resource.c).
-	dcn21_update_seg1(DCN21_PHYPLLA_PIXCLK_RESYNC_CNTL,
+	// dce112_program_pixel_clk_resync(): 8 bpc, so deep colour 0, on the
+	// PHYPLL of this stream's PLL (clk_src_regs[pll] in dcn21_resource.c;
+	// round 8: the trace writes PHYPLLB_PIXCLK_RESYNC_CNTL for HDMI-A-1).
+	dcn21_update_seg1(DCN21_PHYPLL_PIXCLK_RESYNC_CNTL(head.pll),
 		DCN21_PHYPLL_DCCG_DEEP_COLOR_CNTL_MASK, 0);
 
+	dcn_step("otg-timing");	// round 8
 	// optc1_program_timing().
 	uint32 hBlankStart = t.hTotal - t.hFrontPorch;
 	uint32 hBlankEnd = hBlankStart - t.hActive;
@@ -559,6 +570,7 @@ dcn21_enable_stream_timing(dcn21_head& head)
 	dcn21_update(DCN21_FMT_422_CONTROL + opp,
 		DCN21_FMT_LEFT_EDGE_EXTRA_PIXEL_COUNT, 0);
 
+	dcn_step("dpg");	// round 8
 	// dcn20_blank_pixel_data(true) with visual_confirm: DPG colour squares
 	// (opp2_set_disp_pattern_generator).
 	dcn21_write(DCN21_DPG_DIMENSIONS + opp,
@@ -572,6 +584,7 @@ dcn21_enable_stream_timing(dcn21_head& head)
 	if (sAccessLost)
 		return B_IO_ERROR;
 
+	dcn_step("otg-enable");	// round 8
 	// optc2_enable_crtc().
 	dcn21_update(DCN21_OPTC_DATA_SOURCE_SELECT + odm,
 		DCN21_OPTC_SEG0_SRC_SEL_MASK | DCN21_OPTC_NUM_OF_INPUT_SEGMENT,
@@ -965,6 +978,7 @@ dcn21_dpms_on(dcn21_head& head)
 	const dcn_timing& t = head.timing;
 	uint32 dig = head.dig * DCN21_DIG_STRIDE;
 
+	dcn_step("encoder-setup");	// round 8
 	// dcn10_link_encoder_setup(DVI or HDMI).
 	dcn21_update(DCN21_DIG_BE_CNTL + dig, DCN21_DIG_MODE_MASK,
 		(head.hdmiSignal ? DCN21_DIG_MODE_HDMI : DCN21_DIG_MODE_DVI)
@@ -991,6 +1005,7 @@ dcn21_dpms_on(dcn21_head& head)
 	dcn21_update(DCN21_DIG_FE_CNTL + dig, DCN21_DIG_TMDS_PIXEL_ENCODING
 		| DCN21_DIG_TMDS_COLOR_FORMAT_MASK, 0);
 
+	dcn_step("hdmi-signal");	// round 8
 	// Real HDMI signalling + AVI infoframe + optional HDMI 2.0 scrambling.
 	if (head.hdmiSignal)
 		dcn21_program_hdmi_signal(head);
@@ -1006,6 +1021,7 @@ dcn21_dpms_on(dcn21_head& head)
 	if (sAccessLost)
 		return B_IO_ERROR;
 
+	dcn_step("transmitter-on");	// round 8
 	// dcn10_link_encoder_enable_tmds_output(): VBIOS transmitter enable.
 	dcn21_dig_transmitter_control_v1_6 tx;
 	memset(&tx, 0, sizeof(tx));
@@ -1073,6 +1089,11 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 		return B_NOT_SUPPORTED;
 	}
 	head.dig = (uint32)transmitter;
+	head.pll = head.dig;
+	HEADLOG("connector %" B_PRIu32 " encoder 0x%x enum %" B_PRIu32
+		" -> transmitter %" B_PRIu32 ", pll combophy%" B_PRIu32 "\n",
+		state->connector, (unsigned)connector->encoder.objectID,
+		connector->encoder.linkEnumeration, head.dig, head.pll);
 	head.hpd = state->hpd;
 	head.encoderObject = (uint8)connector->encoder.objectID;
 	head.connectorObject = (uint8)connector->objectID;
@@ -1116,15 +1137,30 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 	}
 
 	HEADLOG("connector %" B_PRIu32 " otg%" B_PRIu32 " dig%" B_PRIu32 " phy %"
-		B_PRIu32 " pll combophy0 hpd%" B_PRId32 " mode %" B_PRIu32 "x%" B_PRIu32
-		" total %" B_PRIu32 "x%" B_PRIu32 " %" B_PRIu32 " kHz dvi\n",
-		state->connector, head.otg, head.dig, head.dig, head.hpd + 1,
+		B_PRIu32 " pll combophy%" B_PRIu32 " hpd%" B_PRId32 " mode %" B_PRIu32
+		"x%" B_PRIu32 " total %" B_PRIu32 "x%" B_PRIu32 " %" B_PRIu32
+		" kHz %s\n", state->connector, head.otg, head.dig, head.dig, head.pll,
+		head.hpd + 1,
 		head.timing.hActive, head.timing.vActive, head.timing.hTotal,
-		head.timing.vTotal, head.timing.pixelKHz);
+		head.timing.vTotal, head.timing.pixelKHz,
+		head.hdmiSignal ? "hdmi" : "dvi");
+
+	// Round 8: the panel's PHY (the DIG whose back end has a front end)
+	// and its PLL are never touched.
+	for (uint32 i = 0; i < DCN21_DIG_COUNT; i++) {
+		uint32 be = dcn21_read(DCN21_DIG_BE_CNTL + i * DCN21_DIG_STRIDE);
+		if (be != 0xffffffff && (be & DCN21_DIG_FE_SOURCE_SELECT_MASK) != 0
+			&& i == head.pll) {
+			HEADLOG("pll combophy%" B_PRIu32 " belongs to the lit dig%" B_PRIu32
+				", not started\n", head.pll, i);
+			return B_BUSY;
+		}
+	}
 
 	uint32 opp = head.otg * DCN21_OPP_STRIDE;
 	uint32 otg = head.otg * DCN21_OTG_STRIDE;
 
+	dcn_step("fmt");	// round 8
 	// dce110_apply_single_controller_ctx_to_hw(), in its order.
 	// disable_stream_gating: DSC only; no DSC on this stream.
 	dcn21_program_fmt(opp);
@@ -1146,6 +1182,7 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 		(uint32)startLine & DCN21_OTG_FIELD15_MASK);
 	// set_drr and set_static_screen_control again, as the caller does.
 	dcn21_drr_and_static_screen(head.otg);
+	dcn_step("dig-connect");	// round 8
 	// enc1_dig_connect_to_otg().
 	dcn21_update(DCN21_DIG_FE_CNTL + head.dig * DCN21_DIG_STRIDE,
 		DCN21_DIG_SOURCE_SELECT_MASK, head.otg);
@@ -1156,6 +1193,7 @@ dcn21_head_start(const dcn_connector_state* state, const edid1_info* edid)
 		return status;
 	}
 
+	dcn_step("plane");	// round 8
 	if (head.realPlane) {
 		status = dcn21_enable_real_plane(head);
 		if (status != B_OK)

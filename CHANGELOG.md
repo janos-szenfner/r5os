@@ -8,6 +8,20 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-29 - Display: round 8, step 2 used the panel's PLL; a freeze is now named
+
+- Round 7 stick (5625U): the CONFIG_MEMSIZE fix works (DMU open from the loader on, PSP first-pass DMUB `fence 0xb status 0`, step 1 found `L22i-30` 1920x1080@60), and boot 1 proved the cause. Boot 2 (step 2) blacked out the internal panel and froze; no syslog and no marker survived.
+- Cause found in the source: step 2 ran `SetPixelClock` with `ATOM_COMBOPHY_PLL0` and wrote `PHYPLLA_PIXCLK_RESYNC_CNTL`. PLL0/PHYPLLA is PHY A, the eDP panel's PHY, and the DP DTO the panel runs on reuses PHYPLLA's registers (Linux v6.12 `dcn21_resource.c`, `clk_src_regs[0]`). The mmiotrace uses PHYPLL B for HDMI-A-1 and writes nothing to OTG0, DIG0 or PHYPLLA during the HDMI enable.
+- Change:
+  - `dcn21_head.cpp`: the stream's PLL is its PHY (`ATOM_COMBOPHY_PLL0 + n`, `command_table_helper2_dce112.c clock_source_id_to_atom()`), for the start and the power-down; the resync register is `PHYPLL<n>_PIXCLK_RESYNC_CNTL`; a PLL whose DIG has a front end (the lit panel) is refused; the start logs transmitter and PLL.
+  - `dcn_display.cpp`: `dcn_step()` rewrites the marker with a step counter and appends the step to `radeon_hd_dcn_steps`, both fsynced, before each of the 11 head steps; the next start prints `last start step:` lines. After a head start the marker stays armed as `settle-head` for 10 s.
+  - Bisect probes: the loader points now need `dcn_bisect true` too; the three points before the loader reads the settings are removed. `memsize_read` stays off (no boot-next plan sets it); the lines stay as in round 7, so this branch merges cleanly with `radeon-no-legacy-regs` (audit F1 to F5), which the round 8 stick also needs.
+  - `boot-next dcn8` replaces `dcn7`: boot 1 step 2, boot 2 steps 2+3, boot 3 the DMUB start alone.
+  - `docs/DISPLAY-DCN.md`, "Round 8".
+- Not changed: the GFX9 contracts, `dcn_psp_dmub_first`.
+- Tested: one `scripts/build-locked.sh` plus one rebuild after a compile error in the loader (`<driver_settings.h>` resolves to `boot/driver_settings.h` there; now `<os/drivers/driver_settings.h>`): `jam_exit=0`, `mesa_exit=0`. That build still had `memsize_read` removed; the `radeon_hd.cpp` lines were then put back exactly as in round 7, which built and ran on the stick. QEMU/KVM with OVMF, the new `haiku_loader.efi` and a private image copy: app_server up, screen drawn (43 227 of 43 240 sampled pixels not black), no `R5 dcn bisect` lines. `boot-next dcn8` host test: boot 1, 2, 3 settings, then the file removed. Not testable in QEMU: step 2, the step log and the settle marker (no DCN GPU).
+- Limits: not run on the 5625U. That PLL0 caused the black panel and the freeze is the most likely explanation, not a proven one. R5 runs the VBIOS tables on the CPU; Linux runs them in the DMCUB on DCN 2.1.
+
 ## 2026-11-29 - Display: round 7, the misaligned CONFIG_MEMSIZE read into the display block, a one-boot bisect probe, and the DMUB start from the Linux trace
 
 - Problem: under Linux with amdgpu blacklisted the 5625U firmware leaves the display block (DMU) readable (`DC_PINSTRAPS 0x00008000`, `generated/hdmi-logs/round-7-linux/before.txt`). Under R5 every DMU register read `0xffffffff` already at radeon_hd's first DCN read, in every round.

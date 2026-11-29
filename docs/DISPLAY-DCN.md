@@ -346,7 +346,7 @@ Linux never touches `0x3dc` or `0x3e0` before DC; it reads `RCC_CONFIG_MEMSIZE` 
 
 **Most likely cause:** this misaligned read into a hole of the DMU window leaves the DMU register interface not answering, and every later DMU read times out. It is the first DMU-range access R5 makes, it is the only one Linux does not make, and its timing matches. Not yet proven on hardware: boot 1 of the round 7 stick (below) proves or rules it out.
 
-**Fix (radeon_hd only, no shared code):** on DCN parts (`!radeon_hd_uses_dce()`) the read is skipped; DCE parts keep it. Nothing else changes, because the value was ignored. `memsize_read true` in the radeon_hd settings brings the old read back for the proof boot. A real `RCC_CONFIG_MEMSIZE` read is not added: it would set `graphics_memory_size` to 512 MiB and change the VRAM hole setup of the GFX9 path.
+**Fix (radeon_hd only, no shared code):** on DCN parts (`!radeon_hd_uses_dce()`) the read is skipped; DCE parts keep it. Nothing else changes, because the value was ignored. Round 7 boot 1 proved it on the 5625U (`after mmio map` read `0x00008000`, `after memsize and fb map` read `0xffffffff`); `memsize_read` stays off by default and no boot-next plan sets it any more (the lines stay as in round 7, so this branch merges cleanly with `radeon-no-legacy-regs`, which carries the same fix). A real `RCC_CONFIG_MEMSIZE` read is not added: it would set `graphics_memory_size` to 512 MiB and change the VRAM hole setup of the GFX9 path.
 
 ### The bisect probe (read only)
 
@@ -388,6 +388,40 @@ Deliberate differences: R5 does not send the `GPINT` stop (the firmware is in re
 ### HDMI enable, Linux reference
 
 amdgpu drives `HDMI-A-1` on OTG1 and DIG1 at 1080p60 (`OTG1_OTG_H_TOTAL 0x897`, `V_TOTAL 0x464`), after the eDP panel on OTG0/DIG0. The order of the DIG writes (`generated/hdmi-logs/round-7-linux/amdgpu-hdmi-writes.txt`): audio (`AFMT_CNTL 0x1`, ACR), OTG1 clock and timing, `ODM1_OPTC_DATA_SOURCE_SELECT 0xf100`, `OTG1_OTG_CONTROL 0x80000301`, `DIG1_DIG_FE_CNTL 0x1`, `DIG1_DIG_BE_CNTL 0x30000` (mode 3, HDMI), `DIG_FE_CNTL 0x11 -> 0x111`, `DIG1_HDMI_CONTROL 0x10019`, the info frames (AVI header `0xd0282`), `HDMI_GENERIC_PACKET_CONTROL0 0x3`, `DIG_BE_CNTL 0x30200 -> 0x10030000 -> 0x10030200`, `AFMT_CNTL 0x101`. R5's step 2 uses the same mode value (`DCN21_DIG_MODE_HDMI 3`) and front-end select (`1 << dig`, `0x200` for DIG1). The transmitter itself is a VBIOS table in both. A value-by-value check of steps 2 and 3 against this list needs registers that answer, so it waits for the stick.
+
+## Round 8: step 2 blacked out the panel (29 Nov 2026)
+
+Round 7 on the 5625U: the DMU answered from the loader to the desktop, the PSP accepted DMUB in the first pass (`fence 0xb status 0`), and step 1 found the monitor (`L22i-30`, 1920x1080@60). Boot 2 (step 2, `dcn_hdmi_modeset true`) blacked out the **internal panel** and froze the machine. No syslog reached the disk and no crash marker was left, so the freeze came after `head_start()` had returned and cleared its marker.
+
+### The cause in the source
+
+Boot 0 shows the panel on OTG0, DIG0 (back end `0x100`), PHY A, with `OTG0_PIXEL_RATE_CNTL 0x10`: the eDP runs on the DP DTO. Step 2 (`dcn21_head.cpp`) started HDMI-A-1 on OTG1 with:
+
+- `SetPixelClock` with `pll_id ATOM_COMBOPHY_PLL0` (fixed), in `dcn21_enable_stream_timing()` and again in `dcn21_head_off()`;
+- `PHYPLLA_PIXCLK_RESYNC_CNTL` for the resync (fixed).
+
+PLL0 is PHY A's PLL, the panel's PHY (`atomfirmware.h`: `ATOM_COMBOPHY_PLL0` 20 to `PLL5` 25; `command_table_helper2_dce112.c clock_source_id_to_atom()`, which DCN 2.1 uses, maps `CLOCK_SOURCE_COMBO_PHY_PLLn` to `ATOM_COMBOPHY_PLLn`). Linux v6.12 `dcn21_resource.c` builds five PLL clock sources on `clk_src_regs[0..4]` = PHYPLL A to E, and the DP DTO the panel runs on is created on `clk_src_regs[0]` too ("todo: not reuse phy_pll registers"). So both writes hit the panel's clock path. The mmiotrace shows what Linux does for the same monitor: `PHYPLLB_PIXCLK_RESYNC_CNTL` (read `0x101`, written `0x101`), PLL B, the HDMI PHY's own PLL. Linux writes nothing to OTG0, DIG0 or PHYPLLA during the HDMI enable (72.540 to 72.595 s in the trace).
+
+**Fix:** `dcn21_head.pll` is the PHY of the stream (`transmitter`, `link_factory.c translate_encoder_to_transmitter()`); `SetPixelClock` (on and off) uses `ATOM_COMBOPHY_PLL0 + pll`, and the resync uses `PHYPLL<n>_PIXCLK_RESYNC_CNTL` (`0x0040 + n`, E at `0x004c`, `BASE_IDX 1`). A new check refuses a PLL whose DIG has a front end, which is the lit panel's. The start logs `encoder ... -> transmitter n, pll combophyn`. In Linux the first free PLL is taken (`dc_resource_find_first_free_pll()`); the trace shows it is B for this setup, the same as the PHY rule.
+
+### What else differs from Linux (not changed)
+
+- Linux runs `SetPixelClock`, `DIGxEncoderControl` and `DIG1TransmitterControl` in the DMCUB (`command_table2.c`, `dmub_command_table` is true for DCN 2.1 in `dcn21_resource.c`). The trace has `DMCUB_INBOX1_WPTR` writes exactly where those tables run. R5 runs them in the AtomBIOS interpreter on the CPU, the path Linux takes without DMUB. They are the same tables.
+- DPG: Linux blanks with black (`DPG_CONTROL 0x41`); R5 shows colour squares on purpose.
+- `OTG1_OTG_VSTARTUP_PARAM` `0xd`, `VUPDATE_PARAM 0x11b0226`, `VREADY_PARAM 0x16e` come from DML in Linux; R5 computes them without a plane (deliberate difference in step 2).
+- For HDMI Linux sets `FMT_DYNAMIC_EXP_CNTL 0x11`; R5's DVI path resets it (the HDMI path of step 3 is checked on the stick).
+
+### A freeze is named
+
+- `dcn_step()` (`dcn_display.cpp`): every step of the head start rewrites the marker as `armed head-<nn>-<step>` and appends the step to `radeon_hd_dcn_steps` next to the marker, both fsynced before the step runs. The steps are `fmt`, `otg-clocks`, `setpixelclock`, `otg-timing`, `dpg`, `otg-enable`, `dig-connect`, `encoder-setup`, `hdmi-signal`, `transmitter-on`, `plane`.
+- The next start prints the old step log as `dcn: last start step: <time> head-<nn>-<step>`, and an armed marker as `the last start did not finish step ...`.
+- After a head start that returned, the marker stays armed as `settle-head` for 10 s (a thread clears it), so a black screen or a freeze shortly after the start is named too.
+
+### Bisect probes
+
+The round 7 probes stay, all behind `dcn_bisect true`. The loader now reads the setting too: the points before the loader read the settings (start, after the text console, before `main`) are gone, and the GOP and before-kernel points only run with the setting. `memsize_read` stays off (no plan sets it).
+
+The legacy reads of `generated/GPU-TRACE-AUDIT-GEMINI.md` F1, F2, F4, F5 (`bios.cpp` scratch write and `isposted` CRTC reads, `sensors.cpp`, the VGA ROM fallback) run at every start, also in round 7 boot 0, which worked, so they are not what blacked out the panel in step 2. They are fixed on the separate branch `radeon-no-legacy-regs`; this branch does not touch those files.
 
 ## DP over USB-C, next
 

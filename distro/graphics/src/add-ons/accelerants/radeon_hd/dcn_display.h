@@ -81,6 +81,8 @@ bool dcn_vbios_pin_lookup(uint8 gpioId, uint32* regIndex, uint8* bitShift);
 // step must not run.
 bool dcn_marker_arm(const char* step);
 void dcn_marker_clear();
+// Round 8: a step inside an armed marker (counter + fsynced step log).
+void dcn_step(const char* step);
 
 // A failed step switches DCN off for the rest of this boot.
 void dcn_switch_off(const char* why);

@@ -67,6 +67,12 @@ static dcn_records sRecords[ATOM_MAX_SUPPORTED_DEVICE];
 static pthread_mutex_t sDcnLock = PTHREAD_MUTEX_INITIALIZER;
 static bool sDcnOff = false;
 static char sMarkerPath[B_PATH_NAME_LENGTH];
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+static char sStepPath[B_PATH_NAME_LENGTH];
+	// round 8 step log, next to the marker (dcn_step())
+// SPDX-SnippetEnd
 static uint64 sSettingsGeneration = 0;
 
 // atomfirmware.h: master data table format 2, gpio_pin_lut is index 12
@@ -221,6 +227,20 @@ dcn_marker_start()
 	}
 	snprintf(sMarkerPath, sizeof(sMarkerPath), "%s/radeon_hd_dcn_marker",
 		dir);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	// Round 8: the steps of the last head start, then a new log.
+	snprintf(sStepPath, sizeof(sStepPath), "%s/radeon_hd_dcn_steps", dir);
+	FILE* steps = fopen(sStepPath, "r");
+	if (steps != NULL) {
+		char line[96];
+		while (fgets(line, sizeof(line), steps) != NULL)
+			DCNLOG("last start step: %s", line);
+		fclose(steps);
+		unlink(sStepPath);
+	}
+// SPDX-SnippetEnd
 
 	FILE* file = fopen(sMarkerPath, "r");
 	if (file == NULL)
@@ -273,6 +293,81 @@ void
 dcn_marker_clear()
 {
 	unlink(sMarkerPath);
+}
+
+
+// Round 8 (docs/DISPLAY-DCN.md, "A freeze is named"): a step inside a
+// marker. The marker is rewritten with a step counter, and the step is
+// appended to radeon_hd_dcn_steps, both fsynced before the step runs, so a
+// freeze in the middle of the head start names the last step on the next
+// start. The step log of the last start is printed by dcn_marker_start().
+static int32 sStepCount;
+
+
+void
+dcn_step(const char* step)
+{
+	sStepCount++;
+	char name[32];
+	// The marker reads at most 31 characters of the step name.
+	snprintf(name, sizeof(name), "head-%02" B_PRId32 "-%s", sStepCount, step);
+	char text[96];
+	snprintf(text, sizeof(text), "armed %s %llu\n", name,
+		(unsigned long long)sSettingsGeneration);
+	dcn_marker_write(text);
+	if (sStepPath[0] != 0) {
+		int fd = open(sStepPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (fd >= 0) {
+			char line[96];
+			int length = snprintf(line, sizeof(line), "%" B_PRId64 " %s\n",
+				system_time(), name);
+			if (length > 0 && write(fd, line, length) == length)
+				fsync(fd);
+			close(fd);
+		}
+	}
+}
+
+
+// After the head starts, the marker stays armed as "settle-head" for
+// kSettleTime, so a black screen or freeze shortly after the head start is
+// still named on the next start.
+static const bigtime_t kSettleTime = 10000000;
+
+
+static status_t
+dcn_settle_thread(void*)
+{
+	snooze(kSettleTime);
+	pthread_mutex_lock(&sDcnLock);
+	FILE* file = fopen(sMarkerPath, "r");
+	char state[16] = "";
+	char step[32] = "";
+	if (file != NULL) {
+		if (fscanf(file, "%15s %31s", state, step) != 2)
+			step[0] = 0;
+		fclose(file);
+	}
+	if (strcmp(step, "settle-head") == 0) {
+		unlink(sMarkerPath);
+		DCNLOG("settle-head: 10 s after the head start, marker cleared\n");
+	}
+	pthread_mutex_unlock(&sDcnLock);
+	return B_OK;
+}
+
+
+static void
+dcn_settle_start()
+{
+	if (!dcn_marker_arm("settle-head"))
+		return;
+	thread_id thread = spawn_thread(dcn_settle_thread, "dcn settle",
+		B_LOW_PRIORITY, NULL);
+	if (thread < 0 || resume_thread(thread) != B_OK) {
+		// Without the thread the marker would stay: clear it now.
+		dcn_marker_clear();
+	}
 }
 
 
@@ -525,6 +620,8 @@ dcn_probe_locked()
 		dcn_marker_clear();
 		if (status != B_OK)
 			dcn_switch_off("the HDMI head did not start");
+		else
+			dcn_settle_start();
 	}
 	if (found == 0 && dpFound == 0)
 		DCNLOG("no HDMI, DVI or DP connector in the VBIOS\n");
