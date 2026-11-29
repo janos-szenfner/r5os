@@ -8,6 +8,22 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-11-29 - Display: round 10, the HDMI plane gets the HUBBUB system context Linux sets at dc init
+
+- Round 9 stick (5625U): HDMI shows a picture: colour squares with HDMI and with DVI signalling, `chain ok`, no crash. The plane (step 3) replayed its 802 writes, but the monitor showed no test frame.
+- Review of the whole plane path against the trace, including the state Linux sets before the HDMI window (`docs/DISPLAY-DCN.md`, "Round 10"):
+  - `hubbub21_init_dchub()` (`DCN_VM_FB_LOCATION_BASE/TOP`, `FB_OFFSET`, AGP, VMID 0) and `dcn21_dchvm_init()` run at Linux's dc init; R5 never ran them, so HUBP translated the surface address with the firmware's frame-buffer range, and the replay's host-VM arbiter setting had no rIOMMU handshake;
+  - the display SMU message R5 used as "hard min DCFCLK" was `0x05`, `SetDprefclkFreq` (`rn_clk_mgr_vbios_smu.c`); DCFCLK is `0x08`.
+- Change (`dcn21_head.cpp`, `dcn21_regs.h`):
+  - step `dchub` before the plane: the system context written from R5's own GC MC registers (as Linux takes it from `adev->gmc`), then the DCHVM init with its polls; before and after logged;
+  - SMU: DCFCLK `0x08` 400 MHz, deep sleep DCFCLK `0x09` 11 MHz (Linux's values); DISPCLK/DPPCLK stay at least 720 MHz on purpose (R5's panel runs on one pipe, Linux's on two);
+  - the test frame is opaque, and the CPU writes are read back and fenced before the plane starts;
+  - read-back after the plane: HUBP control (underflow, blank, timeout), flip control, the address in use, read-line status, MPCC status, OTG pipe update, OPP pipe; underflow cleared and checked again.
+- `boot-next dcn10`: boot 1 steps 2+3 HDMI, boot 2 steps 2+3 DVI.
+- Not changed: step 4 stays off (`multi_screen` false); the GFX9 contracts.
+- Tested: see below.
+- Limits: not run on the 5625U. That the frame-buffer range caused the black plane is the most likely explanation, not a proven one; the `dchub before:` line on the stick shows the firmware's values.
+
 ## 2026-11-29 - Display: round 9, the HDMI path made to match the Linux trace (VBIOS tables in the DMCUB, back end reconnected, the trace's plane)
 
 - Round 8 stick (5625U, `68dc8928c7` + PR #4714): no crash, the panel stayed on; the monitor stayed in standby (no valid TMDS signal) in all boots. Every table returned "No error" and OTG1 ran at 60 Hz, but `DIG1_DIG_BE_CNTL` ended without a front end and `OTG1_PIXEL_RATE_CNTL` showed DIO FIFO error 3.

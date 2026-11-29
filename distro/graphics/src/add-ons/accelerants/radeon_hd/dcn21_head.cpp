@@ -113,9 +113,13 @@ static const uint32 kHdmiScrambleThresholdKHz = 340000;
 static const uint32 kVbiosSmuMsgByte = (0x16000u + 0x0283u) * 4u;	// C2PMSG_67
 static const uint32 kVbiosSmuParamByte = (0x16000u + 0x0293u) * 4u;	// C2PMSG_83
 static const uint32 kVbiosSmuRespByte = (0x16000u + 0x029bu) * 4u;	// C2PMSG_91
+// Linux v6.12 rn_clk_mgr_vbios_smu.c VBIOSSMC_MSG_*. Round 10: HardMinDcfclk
+// is 0x08; round 6 used 0x05, which is SetDprefclkFreq (the DP reference
+// clock that the panel's DP DTO runs from).
 static const uint32 kVbiosSmuSetDispclk = 0x04u;
-static const uint32 kVbiosSmuSetHardMinDcfclk = 0x05u;
 static const uint32 kVbiosSmuSetDppclk = 0x07u;
+static const uint32 kVbiosSmuSetHardMinDcfclk = 0x08u;
+static const uint32 kVbiosSmuSetMinDeepSleepDcfclk = 0x09u;
 static const uint32 kVbiosSmuSetDisplayCount = 0x0cu;
 
 // ObjectID.h encoder ids.
@@ -969,6 +973,174 @@ dcn21_program_hdmi_signal(const dcn21_head& head)
 }
 
 
+// Round 10: hubbub21_init_dchub() and dcn21_dchvm_init() (Linux v6.12
+// dcn21_hubbub.c), which amdgpu runs at dc init (trace 71.1113) and R5 never
+// ran. Without them HUBP translates the surface address with whatever the
+// firmware left: DCN_VM_FB_LOCATION_TOP is in 16 MiB units, so a firmware
+// top that only covers its own framebuffer puts R5's buffer (FB offset
+// 0x10c9000) outside the frame buffer; and the plane's
+// DCHUBBUB_ARB_HOSTVM_CNTL expects the rIOMMU handshake. The values are
+// R5's own MC layout, as Linux takes them from adev->gmc (amdgpu_dm.c
+// mmhub_read_system_context()): FB base/top/offset and AGP from the GC MC
+// registers, VMID 0 from GC VM_CONTEXT0 (the GART), base | 1 ("hack" in
+// hubbub21_init_dchub()). On the 5625U the trace has 0xf400, 0xf41f, 0x810,
+// AGP 0xffffff/0/0, R5's MC logs FB_LOCATION 0xf400-0xf41f, FB_OFFSET 0x810.
+static void
+dcn21_hubbub_init_dchub()
+{
+	uint32 fbBase = Read32(OUT, DCN21_GC_BYTES(0x980u)) & 0xffffffu;
+	uint32 fbTop = Read32(OUT, DCN21_GC_BYTES(0x981u)) & 0xffffffu;
+	uint32 fbOffset = Read32(OUT, DCN21_GC_BYTES(0x96bu)) & 0xffffffu;
+	uint32 agpTop = Read32(OUT, DCN21_GC_BYTES(0x982u)) & 0xffffffu;
+	uint32 agpBot = Read32(OUT, DCN21_GC_BYTES(0x983u)) & 0xffffffu;
+	uint32 agpBase = Read32(OUT, DCN21_GC_BYTES(0x984u)) & 0xffffffu;
+	HEADLOG("dchub before: fb 0x%" B_PRIx32 "-0x%" B_PRIx32 " offset 0x%"
+		B_PRIx32 " agp bot 0x%" B_PRIx32 " top 0x%" B_PRIx32 " base 0x%"
+		B_PRIx32 " ctx0 cntl 0x%" B_PRIx32 " dchvm ctrl0 0x%" B_PRIx32
+		" riommu 0x%" B_PRIx32 "/0x%" B_PRIx32 " clk 0x%" B_PRIx32 "\n",
+		dcn21_read(DCN21_DCN_VM_FB_LOCATION_BASE),
+		dcn21_read(DCN21_DCN_VM_FB_LOCATION_TOP),
+		dcn21_read(DCN21_DCN_VM_FB_OFFSET), dcn21_read(DCN21_DCN_VM_AGP_BOT),
+		dcn21_read(DCN21_DCN_VM_AGP_TOP), dcn21_read(DCN21_DCN_VM_AGP_BASE),
+		dcn21_read(DCN21_DCN_VM_CONTEXT0_CNTL),
+		Read32(OUT, DCN21_DCHVM_CTRL0_BYTES),
+		Read32(OUT, DCN21_DCHVM_RIOMMU_CTRL0_BYTES),
+		Read32(OUT, DCN21_DCHVM_RIOMMU_STAT0_BYTES),
+		Read32(OUT, DCN21_DCHVM_CLK_CTRL_BYTES));
+	if (fbBase == 0 || fbTop < fbBase || fbOffset == 0) {
+		HEADLOG("dchub: GC MC layout fb 0x%" B_PRIx32 "-0x%" B_PRIx32
+			" offset 0x%" B_PRIx32 " is not usable, left alone\n", fbBase,
+			fbTop, fbOffset);
+		return;
+	}
+
+	// hubbub21_init_dchub(), in its order.
+	dcn21_write(DCN21_DCN_VM_FB_LOCATION_BASE, fbBase);
+	dcn21_write(DCN21_DCN_VM_FB_LOCATION_TOP, fbTop);
+	dcn21_write(DCN21_DCN_VM_FB_OFFSET, fbOffset);
+	dcn21_write(DCN21_DCN_VM_AGP_BOT, agpBot);
+	dcn21_write(DCN21_DCN_VM_AGP_TOP, agpTop);
+	dcn21_write(DCN21_DCN_VM_AGP_BASE, agpBase);
+	// dcn20_vmid_setup() for VMID 0 when the GART has a range: start, end
+	// (4 KiB pages), CNTL depth 0 / block size 0, then the base.
+	uint32 startLo = Read32(OUT, DCN21_GC_BYTES(0x90bu));
+	uint32 startHi = Read32(OUT, DCN21_GC_BYTES(0x90cu));
+	uint32 endLo = Read32(OUT, DCN21_GC_BYTES(0x92bu));
+	uint32 endHi = Read32(OUT, DCN21_GC_BYTES(0x92cu));
+	uint32 baseLo = Read32(OUT, DCN21_GC_BYTES(0x8ebu));
+	uint32 baseHi = Read32(OUT, DCN21_GC_BYTES(0x8ecu));
+	if (startLo != endLo || startHi != endHi) {
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_START_HI, startHi);
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_START_LO, startLo);
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_END_HI, endHi);
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_END_LO, endLo);
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_CNTL, 0);
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_BASE_HI, baseHi);
+		dcn21_write(DCN21_DCN_VM_CONTEXT0_BASE_LO, baseLo | 1);
+	}
+
+	// dcn21_dchvm_init(): HOSTVM_INIT_REQ, poll RIOMMU_ACTIVE 100 x 5 us,
+	// then POWERSTATUS, PREFETCH_REQ, clock gating on, poll PREFETCH_DONE.
+	uint32 ctrl0 = Read32(OUT, DCN21_DCHVM_CTRL0_BYTES);
+	Write32(OUT, DCN21_DCHVM_CTRL0_BYTES, ctrl0 | DCN21_HOSTVM_INIT_REQ);
+	bool active = false;
+	for (int i = 0; i < 100 && !active; i++) {
+		active = (Read32(OUT, DCN21_DCHVM_RIOMMU_STAT0_BYTES)
+			& DCN21_RIOMMU_ACTIVE) != 0;
+		if (!active)
+			spin(5);
+	}
+	bool prefetched = false;
+	if (active) {
+		uint32 riommu = Read32(OUT, DCN21_DCHVM_RIOMMU_CTRL0_BYTES);
+		Write32(OUT, DCN21_DCHVM_RIOMMU_CTRL0_BYTES,
+			riommu | DCN21_HOSTVM_POWERSTATUS);
+		Write32(OUT, DCN21_DCHVM_RIOMMU_CTRL0_BYTES,
+			riommu | DCN21_HOSTVM_POWERSTATUS | DCN21_HOSTVM_PREFETCH_REQ);
+		uint32 clk = Read32(OUT, DCN21_DCHVM_CLK_CTRL_BYTES);
+		Write32(OUT, DCN21_DCHVM_CLK_CTRL_BYTES, clk & ~DCN21_HVM_GATE_DIS_MASK);
+		// REG_WAIT(..., 1, 5, 100): 100 tries 5 us apart.
+		for (int i = 0; i < 100 && !prefetched; i++) {
+			prefetched = (Read32(OUT, DCN21_DCHVM_RIOMMU_STAT0_BYTES)
+				& DCN21_HOSTVM_PREFETCH_DONE) != 0;
+			if (!prefetched)
+				spin(5);
+		}
+	}
+	HEADLOG("dchub after: fb 0x%" B_PRIx32 "-0x%" B_PRIx32 " offset 0x%"
+		B_PRIx32 " agp 0x%" B_PRIx32 "/0x%" B_PRIx32 "/0x%" B_PRIx32
+		" vmid0 0x%" B_PRIx32 "%08" B_PRIx32 "-0x%" B_PRIx32 "%08" B_PRIx32
+		" base 0x%" B_PRIx32 "%08" B_PRIx32 " riommu %s, prefetch %s\n",
+		dcn21_read(DCN21_DCN_VM_FB_LOCATION_BASE),
+		dcn21_read(DCN21_DCN_VM_FB_LOCATION_TOP),
+		dcn21_read(DCN21_DCN_VM_FB_OFFSET), agpBot, agpTop, agpBase, startHi,
+		startLo, endHi, endLo, baseHi, baseLo | 1,
+		active ? "active" : "NOT ACTIVE", prefetched ? "done" : "NOT DONE");
+}
+
+
+// Round 10: the plane's state after the start, so a picture that does not
+// come names the link: per pipe the HUBP control (underflow, blank,
+// timeout), the flip control (update lock, flip pending), the address
+// HUBP has in use, the read-line status; per MPCC idle/busy/disabled/pixel
+// error; the OTG pipe update status; OPP pipe clock. Underflow is cleared
+// once and read again two frames later.
+static void
+dcn21_log_plane(const char* stage)
+{
+	for (uint32 p = 0; p < 2; p++) {
+		uint32 h = p * DCN21_HUBP_PIPE_BYTES;
+		uint32 m = p * DCN21_MPCC_PIPE_BYTES;
+		HEADLOG("plane %s: hubp%" B_PRIu32 " cntl 0x%08" B_PRIx32 " flip 0x%08"
+			B_PRIx32 " inuse 0x%" B_PRIx32 "%08" B_PRIx32 " earliest 0x%" B_PRIx32
+			"%08" B_PRIx32 " readline 0x%08" B_PRIx32 " mpcc%" B_PRIu32
+			" status 0x%08" B_PRIx32 "\n", stage, p + 1,
+			Read32(OUT, DCN21_HUBP1_DCHUBP_CNTL_BYTES + h),
+			Read32(OUT, DCN21_HUBPREQ1_FLIP_CONTROL_BYTES + h),
+			Read32(OUT, DCN21_HUBPREQ1_INUSE_HIGH_BYTES + h),
+			Read32(OUT, DCN21_HUBPREQ1_INUSE_BYTES + h),
+			Read32(OUT, DCN21_HUBPREQ1_EARLIEST_HIGH_BYTES + h),
+			Read32(OUT, DCN21_HUBPREQ1_EARLIEST_BYTES + h),
+			Read32(OUT, DCN21_HUBPRET1_READ_LINE_STATUS_BYTES + h), p + 1,
+			Read32(OUT, DCN21_MPCC1_STATUS_BYTES + m));
+	}
+	HEADLOG("plane %s: otg1 pipe update 0x%08" B_PRIx32 " opp1 pipe 0x%08"
+		B_PRIx32 " dcn_vm fb 0x%" B_PRIx32 "-0x%" B_PRIx32 "\n", stage,
+		Read32(OUT, DCN21_OTG1_PIPE_UPDATE_STATUS_BYTES),
+		Read32(OUT, DCN21_OPP_PIPE1_CONTROL_BYTES),
+		dcn21_read(DCN21_DCN_VM_FB_LOCATION_BASE),
+		dcn21_read(DCN21_DCN_VM_FB_LOCATION_TOP));
+}
+
+
+static void
+dcn21_check_underflow()
+{
+	bool any = false;
+	for (uint32 p = 0; p < 2; p++) {
+		uint32 reg = DCN21_HUBP1_DCHUBP_CNTL_BYTES + p * DCN21_HUBP_PIPE_BYTES;
+		uint32 cntl = Read32(OUT, reg);
+		if ((cntl & DCN21_HUBP_UNDERFLOW_STATUS_MASK) != 0) {
+			any = true;
+			Write32(OUT, reg, cntl | DCN21_HUBP_UNDERFLOW_CLEAR);
+		}
+	}
+	if (!any) {
+		HEADLOG("plane: no hubp underflow\n");
+		return;
+	}
+	snooze(40000);
+	for (uint32 p = 0; p < 2; p++) {
+		uint32 cntl = Read32(OUT,
+			DCN21_HUBP1_DCHUBP_CNTL_BYTES + p * DCN21_HUBP_PIPE_BYTES);
+		HEADLOG("plane: hubp%" B_PRIu32 " underflow after clear and two"
+			" frames: %s (cntl 0x%08" B_PRIx32 ")\n", p + 1,
+			(cntl & DCN21_HUBP_UNDERFLOW_STATUS_MASK) != 0 ? "AGAIN" : "gone",
+			cntl);
+	}
+}
+
+
 // Round 9 (D5): Linux's plane for HDMI-A-1 in the trace mode is a pipe
 // split, HUBP1 and HUBP2 each fetching half the width (viewport start 0
 // and 0x3c0) and blended in MPCC1 -> MPCC2 onto OPP1, with amdgpu's DML
@@ -1111,19 +1283,44 @@ dcn21_enable_real_plane(dcn21_head& head)
 		for (uint32 x = 0; x < width; x++) {
 			bool border = x < 8 || y < 8 || x >= width - 8 || y >= height - 8;
 			bool band = (x > y ? x - y : y - x) < 16;
-			row[x] = border ? 0x00f4f4f4u : (band ? 0x00f0a830u : 0x001c3552u);
+			// Opaque (alpha 0xff): the surface is ARGB8888. The trace's
+			// MPCC blends with global alpha 0xff, so alpha is not read, but
+			// an opaque pixel is right either way.
+			row[x] = border ? 0xfff4f4f4u : (band ? 0xfff0a830u : 0xff1c3552u);
 		}
 	}
+	// The CPU writes went through the write-combined BAR: read one back and
+	// fence, so the HUBP fetch sees the picture.
+	(void)*(volatile uint32*)(cpu + bytes - 4);
+	__sync_synchronize();
 
-	// Ensure DISPCLK/DPPCLK/DCFCLK and DisplayCount cover two active pipes.
+	// Round 10: hubbub21_init_dchub() / dcn21_dchvm_init(), which Linux runs
+	// at dc init before any plane.
+	dcn_step("dchub");
+	dcn21_hubbub_init_dchub();
+
+	// Display clocks through the VBIOS SMU mailbox (rn_vbios_smu_*). Linux
+	// sent (trace 71.709): display count 1, hard min DCFCLK 400 MHz, deep
+	// sleep DCFCLK 11 MHz, DISPCLK 151 MHz, DPPCLK 100 MHz. Deliberate
+	// difference: Linux also splits the eDP panel over pipes 0 and 3, so
+	// 100 MHz per pipe is enough there; under R5 the panel runs on pipe 0
+	// alone at 138.8 MHz and needs DPPCLK above that. So DISPCLK and DPPCLK
+	// stay at least 720 MHz (round 8 and 9 ran with that, panel fine); the
+	// replay's DPPCLK DTOs (8/10) then give the HDMI pipes 576 MHz, above
+	// what they need. DCFCLK 400 and deep sleep 11 are Linux's values.
+	uint32 rDisp = 0, rDpp = 0, rDcf = 0, rCnt = 0, rSleep = 0;
 	uint32 minClkMHz = (head.timing.pixelKHz + 999u) / 1000u;
 	if (minClkMHz < 720)
 		minClkMHz = 720;
-	uint32 rDisp = 0, rDpp = 0, rDcf = 0, rCnt = 0;
 	dcn21_vbios_smu_send(kVbiosSmuSetDisplayCount, 2, &rCnt);
+	dcn21_vbios_smu_send(kVbiosSmuSetHardMinDcfclk, 400, &rDcf);
+	dcn21_vbios_smu_send(kVbiosSmuSetMinDeepSleepDcfclk, 11, &rSleep);
 	dcn21_vbios_smu_send(kVbiosSmuSetDispclk, minClkMHz, &rDisp);
 	dcn21_vbios_smu_send(kVbiosSmuSetDppclk, minClkMHz, &rDpp);
-	dcn21_vbios_smu_send(kVbiosSmuSetHardMinDcfclk, 400, &rDcf);
+	HEADLOG("plane clocks: count %" B_PRIu32 " dcfclk %" B_PRIu32 " sleep %"
+		B_PRIu32 " dispclk %" B_PRIu32 " dppclk %" B_PRIu32 " (1 = ok), dentist"
+		" 0x%08" B_PRIx32 "\n", rCnt, rDcf, rSleep, rDisp, rDpp,
+		dcn21_read_seg1(DCN21_DENTIST_DISPCLK_CNTL));
 
 	// GPU MC address of the visible VRAM buffer: MMHUB MC_VM_FB_LOCATION_BASE
 	// (0x1a82c in mmhub_1_0_offset.h, verified 0x0000f400 on 5625U in Round 2).
@@ -1141,6 +1338,13 @@ dcn21_enable_real_plane(dcn21_head& head)
 		status_t replay = dcn21_replay_plane(surfMc);
 		head.planeOn = replay == B_OK;
 		dcn21_log_chain(head, "after plane");
+		// Round 10: the plane's own state, after two frames (the replay
+		// ends with OTG1_OTG_MASTER_UPDATE_LOCK 0, so the update latches at
+		// the next VUPDATE).
+		snooze(40000);
+		dcn21_log_plane("after replay");
+		dcn21_check_underflow();
+		dcn21_log_plane("after underflow check");
 		HEADLOG("plane on: replay %s, hubp1+hubp2 surf 0x%" B_PRIx64 " %" B_PRIu32
 			"x%" B_PRIu32 " pitch %" B_PRIu32 " smu(cnt=%" B_PRIu32 " disp=%"
 			B_PRIu32 " dpp=%" B_PRIu32 " dcf=%" B_PRIu32 ")\n", strerror(replay),

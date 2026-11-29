@@ -485,6 +485,35 @@ Found by this session beyond D1 to D16:
 - The plane values come from amdgpu's DML for this one mode; R5 has no DML, so other modes get the one-pipe path without DML values.
 - The DMUB command result field is not read; Linux waits only for idle too (`DM_DMUB_WAIT_TYPE_WAIT`).
 
+## Round 10: the plane showed nothing (29 Nov 2026)
+
+Round 9 on the 5625U (`generated/hdmi-logs/round-9-boots-0-3.syslog`): **HDMI shows a picture.** Step 2 gave the colour squares with HDMI and with DVI signalling, `chain ok`, no crash. Step 3 replayed all 802 writes, the pipes powered up, the DPG went off, but the monitor showed no R5 test frame.
+
+### The plane path against the trace, including what Linux set before the HDMI window
+
+| Part | Linux | R5 round 9 | Round 10 |
+|---|---|---|---|
+| HUBBUB system context (`hubbub21_init_dchub()`, dc init 71.1113) | `DCN_VM_FB_LOCATION_BASE 0xf400`, `TOP 0xf41f`, `FB_OFFSET 0x810`, AGP `0xffffff/0/0`, VMID 0 from the GART | **never written**: the firmware's values. `TOP` is in 16 MiB units; a top that covers only the firmware framebuffer puts R5's buffer (FB offset `0x10c9000`, 16.8 MiB) outside the frame buffer | written from R5's own GC MC registers (`MC_VM_FB_LOCATION_*`, `MC_VM_FB_OFFSET`, `MC_VM_AGP_*`, `VM_CONTEXT0_PAGE_TABLE_*`), the way Linux takes them from `adev->gmc`; before and after logged |
+| DCHVM (`dcn21_dchvm_init()`) | `DCHVM_CTRL0 0x1`, `RIOMMU_CTRL0 0x2`, `0x3`, `DCHVM_CLK_CTRL 0xa00` | **never done**, while the replay writes `DCHUBBUB_ARB_HOSTVM_CNTL 0xf0802038` | done: INIT_REQ, poll RIOMMU_ACTIVE, POWERSTATUS, PREFETCH_REQ, clock gating, poll PREFETCH_DONE |
+| System aperture | `HUBPREQn_DCN_VM_SYSTEM_APERTURE 0x3d0000-0x3d0800` (`<< 18` = `0xf400000000`-`0xf420000000`) | the same (replay); R5's MMHUB aperture is the same | = |
+| Display clocks (VBIOS SMU, `rn_clk_mgr_vbios_smu.c`) | count 1, DCFCLK 400 (`0x08`), deep sleep 11 (`0x09`), DISPCLK 151, DPPCLK 100 | **`0x05` sent as "DCFCLK"**: that is `SetDprefclkFreq`, the DP reference clock the panel's DTO runs from; DISPCLK/DPPCLK 720 | DCFCLK `0x08` 400, deep sleep 11, count 2; DISPCLK/DPPCLK stay at least 720 (deliberate: Linux splits the eDP over pipes 0 and 3; under R5 the panel runs on pipe 0 alone at 138.8 MHz and needs more than 100 MHz) |
+| DCHUBBUB arbiter and watermarks | `ARB_*` A–D, SAT_LEVEL, DF_REQ, HOSTVM, DRAM_STATE | replayed | = |
+| DPP/CM/CNVC | `CNVC SURFACE_PIXEL_FORMAT 8`, `FORMAT_CONTROL 0x100101`, CM bypass/ICSC 0 | replayed | = |
+| MPC/OPP/ODM | MPCC1 top 1 bot → MPCC2 top 2, both OPP 1, `MPC_OUT1_MUX 1`, `MPCC_CONTROL 0xffff0423/0422` (global alpha 0xff), OPP_PIPE1 `0x3`, ODM single segment | replayed | =; test frame now opaque (alpha 0xff) although global alpha ignores it |
+| Surface | linear (`TILING_CONFIG 0x80`), pitch `0x77f`, ARGB8888, `0xf41f000000`, viewports 0 and `0x3c0`, 960 wide | same, R5's address `0xf4010c9000` | = |
+| Locks | `OTG1_OTG_MASTER_UPDATE_LOCK` 1/0 around each commit, `DCSURF_FLIP_CONTROL` update lock 0 | replayed, ends unlocked | = |
+| CPU writes to the buffer | (n/a) | painted through the write-combined BAR, no fence | read back and fenced before the plane |
+
+The two causes that fit "everything on, picture black": the HUBBUB system context (the HUBP fetch misses the frame buffer, or stalls in host VM without the rIOMMU handshake). Both are fixed. The wrong SMU message is fixed too; it set the DP reference clock instead of DCFCLK.
+
+### Read-back after the plane
+
+After the replay and two frames: `plane after replay: hubpN cntl ... flip ... inuse ... earliest ... readline ... mpccN status ...` for both pipes, `otg1 pipe update`, `opp1 pipe`, the `DCN_VM` FB range; then the HUBP underflow is cleared and checked again (`no hubp underflow`, or `underflow ... AGAIN`). `dchub before:` / `dchub after:` show the system context and the DCHVM state. The `inuse`/`earliest` address shows whether HUBP took R5's surface.
+
+### Not changed
+
+Step 4 (app_server with two screens) stays off: `multi_screen` is false unless set, and no boot plan sets it. Settings does not see the second head.
+
 ## DP over USB-C, next
 
 The 5625U exposes two external DisplayPort outputs (`DP-1`, `DP-2`) over its USB-C ports in addition to `HDMI-A-1` (confirmed by Arch Linux live USB in Round 3). Step 1 (`dcn_display.cpp`) now logs external `VIDEO_CONNECTOR_DP` connectors with their VBIOS HPD and I2C/AUX records without touching AUX, link training, or modeset. Once HDMI works, DP over USB-C builds on the same DCN 2.1 pipes (HUBP → DPP → MPC → OPP → OPTC → DIG) and adds four DP-specific pieces (all MIT in Linux `v6.12` under `drivers/gpu/drm/amd/display/`):

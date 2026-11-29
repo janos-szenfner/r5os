@@ -531,76 +531,67 @@ if [ "$1" = dcndmub ] || { [ -z "$1" ] && [ -f "$file" ] \
 	exit 0
 fi
 
-# Display round 9 stick plan (docs/DISPLAY-DCN.md, round 9):
+# Display round 10 stick plan (docs/DISPLAY-DCN.md, round 10):
 # Boot 0 runs with defaults (no settings file): DMU open, step 1 only.
-# "boot-next dcn9" saves boot 0 and then runs 3 opt-in boots:
-#   boot 1: step 2, HDMI signalling, VBIOS tables in the DMCUB (it starts
-#           by itself with dcn_hdmi_modeset), colour squares
-#   boot 2: steps 2+3, the trace's pipe-split plane, R5 test frame
-#   boot 3: step 2 with DVI signalling (dcn_hdmi_signal false), squares
-# Then the settings file is removed. Saved in ~/dcn9/boot<n>.txt.
-if [ "$1" = dcn9 ] || { [ -z "$1" ] && [ -f "$file" ] \
-		&& grep -q '^dcn_r9_boot' "$file"; }; then
-	d9=$home/dcn9
-	mkdir -p "$d9" "$(dirname "$file")"
-	if [ "$1" = dcn9 ]; then
+# "boot-next dcn10" saves boot 0 and then runs 2 opt-in boots:
+#   boot 1: steps 2+3, HDMI: colour squares, then the R5 test frame
+#   boot 2: steps 2+3, DVI signalling (dcn_hdmi_signal false)
+# Then the settings file is removed. Saved in ~/dcn10/boot<n>.txt.
+if [ "$1" = dcn10 ] || { [ -z "$1" ] && [ -f "$file" ] \
+		&& grep -q '^dcn_r10_boot' "$file"; }; then
+	d10=$home/dcn10
+	mkdir -p "$d10" "$(dirname "$file")"
+	if [ "$1" = dcn10 ]; then
 		cur=0
 		next=1
 	else
-		cur=$(sed -n 's/^dcn_r9_boot[[:space:]]*\([123]\).*/\1/p' \
+		cur=$(sed -n 's/^dcn_r10_boot[[:space:]]*\([123]\).*/\1/p' \
 			"$file" | head -n 1)
 		case $cur in
 		1) next=2 ;;
-		2) next=3 ;;
-		3) next=done ;;
+		2) next=done ;;
 		*)
-			echo "FAIL dcn9: unknown boot '$cur' in $file"
+			echo "FAIL dcn10: unknown boot '$cur' in $file"
 			exit 1
 			;;
 		esac
 	fi
 	grep -E 'R5 dcn bisect|radeon_hd: dcn|CONFIG_MEMSIZE|last start step|GFX9 scratch|PSP first-pass|PSP green_sardine_dmcub|PSP DMUB' \
-		"${R5_SYSLOG:-/var/log/syslog}" > "$d9/boot$cur.txt" 2>/dev/null
-	echo "boot-next: saved $(wc -l < "$d9/boot$cur.txt") lines in" \
-		"$d9/boot$cur.txt"
+		"${R5_SYSLOG:-/var/log/syslog}" > "$d10/boot$cur.txt" 2>/dev/null
+	echo "boot-next: saved $(wc -l < "$d10/boot$cur.txt") lines in" \
+		"$d10/boot$cur.txt"
 	rm -f "$file"
 	label=
 	case $next in
 	1)
-		label="step-2 (HDMI, tables in the DMCUB, colour squares)"
-		{
-			echo "dcn_hdmi_modeset true"
-			echo "dcn_r9_boot 1"
-		} > "$file"
-		;;
-	2)
-		label="step-2+3 (HDMI + the trace's pipe-split plane)"
+		label="steps 2+3, HDMI (colour squares, then the R5 test frame)"
 		{
 			echo "dcn_hdmi_modeset true"
 			echo "dcn_hdmi_plane true"
-			echo "dcn_r9_boot 2"
+			echo "dcn_r10_boot 1"
 		} > "$file"
 		;;
-	3)
-		label="step-2 with DVI signalling (fallback)"
+	2)
+		label="steps 2+3, DVI signalling"
 		{
 			echo "dcn_hdmi_modeset true"
 			echo "dcn_hdmi_signal false"
-			echo "dcn_r9_boot 3"
+			echo "dcn_hdmi_plane true"
+			echo "dcn_r10_boot 2"
 		} > "$file"
 		;;
 	done)
 		if [ -f "$file" ]; then
-			echo "FAIL dcn9: $file is still there"
+			echo "FAIL dcn10: $file is still there"
 			exit 1
 		fi
 		;;
 	esac
-	echo "$next" > "$d9/next"
+	echo "$next" > "$d10/next"
 	if [ -n "$label" ]; then
-		echo "boot-next: next boot is dcn9 boot $next ($label)"
+		echo "boot-next: next boot is dcn10 boot $next ($label)"
 	else
-		echo "boot-next: dcn9 done, settings file removed"
+		echo "boot-next: dcn10 done, settings file removed"
 	fi
 	echo "boot-next: settings file $file"
 	if [ "${BOOT_NEXT_YES:-1}" = 0 ] || [ "$next" = done ]; then
