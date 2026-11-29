@@ -830,15 +830,126 @@ dcn21_dmub_hw_init()
 	if (cntl == 0xffffffff || (cntl & DCN21_DMCUB_ENABLE) != 0)
 		return;
 
+	// Round 7: dmub_srv_hw_init() for firmware the PSP loaded (Linux v6.12
+	// dmub_srv.c dmub_srv_hw_init(), dmub_dcn20.c reset, setup_windows,
+	// setup_outbox0, setup_mailbox, setup_out_mailbox, reset_release), in
+	// that order, with the sizes and values of the 5625U mmiotrace
+	// (docs/DISPLAY-DCN.md, "DMUB start, Linux and R5"). One VRAM block
+	// holds the VBIOS copy (CW3), the mailbox (REGION4), the trace buffer
+	// (CW5/REGION5) and the firmware state (CW6). CW2 (data) is empty, as
+	// in the trace. CW0 and CW1 belong to the PSP load.
+	const uint32 kBiosBytes = gInfo->shared_info->rom_size;
+	const uint32 kMailboxBytes = 0x4000;	// 2 x DMUB_RB_SIZE (trace)
+	const uint32 kRingBytes = 0x2000;
+	const uint32 kTraceBytes = 0x440;		// trace: REGION5 top 0x43f
+	const uint32 kTraceEntryOffset = 0x10;	// trace: OUTBOX0 base 0xa0000010
+	const uint32 kFwStateBytes = 0x1200;	// trace: CW6 top 0x66001200
+	if (gInfo->rom == NULL || kBiosBytes == 0 || kBiosBytes > 0x100000) {
+		HEADLOG("dmub_hw_init: no VBIOS copy (%" B_PRIu32 " bytes)\n",
+			kBiosBytes);
+		return;
+	}
+	uint64 biosAt = 0;
+	uint64 mailAt = (biosAt + kBiosBytes + 0xfff) & ~(uint64)0xfff;
+	uint64 traceAt = mailAt + kMailboxBytes;
+	uint64 stateAt = (traceAt + kTraceBytes + 0xfff) & ~(uint64)0xfff;
+	uint64 blockBytes = (stateAt + kFwStateBytes + 0xfff) & ~(uint64)0xfff;
+	uint64 vramOffset = 0;
+	uint8* cpu = NULL;
+	if (radeon_vram_alloc(blockBytes, 4096, &vramOffset, &cpu) != B_OK
+		|| cpu == NULL) {
+		HEADLOG("dmub_hw_init: vram alloc %" B_PRIu64 " bytes failed\n",
+			blockBytes);
+		return;
+	}
+	memset(cpu, 0, blockBytes);
+	memcpy(cpu + biosAt, gInfo->rom, kBiosBytes);
+
+	// dmub_dcn20_translate_addr(): gpu - fb_base + fb_offset. The block's
+	// GPU address is fb_base + vramOffset, so the DMCUB offset is
+	// fb_offset + vramOffset. fb_offset is MC_VM_FB_OFFSET << 24 (GC,
+	// gc_9_0_offset.h mmMC_VM_FB_OFFSET 0x096b, byte 0xa5ac; trace 0x810).
+	uint64 fbOffset = (uint64)(Read32(OUT, 0xa5acu) & 0xffffffu) << 24;
+	if (fbOffset == 0) {
+		HEADLOG("dmub_hw_init: MC_VM_FB_OFFSET reads 0\n");
+		return;
+	}
+	uint64 dmcub = fbOffset + vramOffset;
+
 	if (!dcn_marker_arm("dmub-hw-init"))
 		return;
-	// Clear soft reset and enable DMCUB, then poll SCRATCH0 bit 0 up to 100 ms.
+	// dmub_dcn20_reset(): firmware not running (SOFT_RESET set), so no
+	// GPINT stop. SOFT_RESET 1, ENABLE 0, DMUIF reset, rings and SCRATCH0 0.
+	dcn21_update(DCN21_DMCUB_CNTL, DCN21_DMCUB_SOFT_RESET,
+		DCN21_DMCUB_SOFT_RESET);
+	dcn21_update(DCN21_DMCUB_CNTL, DCN21_DMCUB_ENABLE, 0);
+	dcn21_update(DCN21_MMHUBBUB_SOFT_RESET, DCN21_DMUIF_SOFT_RESET,
+		DCN21_DMUIF_SOFT_RESET);
 	dcn21_write(DCN21_DMCUB_INBOX1_RPTR, 0);
 	dcn21_write(DCN21_DMCUB_INBOX1_WPTR, 0);
 	dcn21_write(DCN21_DMCUB_OUTBOX1_RPTR, 0);
 	dcn21_write(DCN21_DMCUB_OUTBOX1_WPTR, 0);
-	dcn21_update(DCN21_DMCUB_CNTL, DCN21_DMCUB_SOFT_RESET | DCN21_DMCUB_ENABLE,
-		DCN21_DMCUB_ENABLE);
+	dcn21_write(DCN21_DMCUB_SCRATCH0, 0);
+	if (sAccessLost) {
+		dcn_marker_clear();
+		return;
+	}
+
+	// dmub_dcn20_setup_windows(): CW2 empty, CW3 VBIOS, REGION4 mailbox
+	// (firmware 1.1 has no cached inbox, dmub_dcn20_use_cached_inbox()),
+	// CW5 and REGION5 trace buffer, CW6 firmware state.
+	dcn21_write(DCN21_DMCUB_CW_OFFSET(2), 0);
+	dcn21_write(DCN21_DMCUB_CW_OFFSET_HIGH(2), 0);
+	dcn21_write(DCN21_DMCUB_CW_BASE(2), 0);
+	dcn21_write(DCN21_DMCUB_CW_TOP(2), 0);
+	uint64 at = dmcub + biosAt;
+	dcn21_write(DCN21_DMCUB_CW_OFFSET(3), (uint32)at);
+	dcn21_write(DCN21_DMCUB_CW_OFFSET_HIGH(3), (uint32)(at >> 32));
+	dcn21_write(DCN21_DMCUB_CW_BASE(3), 0x63000000u);
+	dcn21_write(DCN21_DMCUB_CW_TOP(3), DCN21_DMCUB_WINDOW_ENABLE
+		| ((0x63000000u + kBiosBytes) & DCN21_DMCUB_TOP_MASK));
+	at = dmcub + mailAt;
+	dcn21_write(DCN21_DMCUB_REGION4_OFFSET, (uint32)at);
+	dcn21_write(DCN21_DMCUB_REGION4_OFFSET_HIGH, (uint32)(at >> 32));
+	dcn21_write(DCN21_DMCUB_REGION4_TOP, DCN21_DMCUB_WINDOW_ENABLE
+		| ((kMailboxBytes - 1) & DCN21_DMCUB_TOP_MASK));
+	at = dmcub + traceAt;
+	dcn21_write(DCN21_DMCUB_CW_OFFSET(5), (uint32)at);
+	dcn21_write(DCN21_DMCUB_CW_OFFSET_HIGH(5), (uint32)(at >> 32));
+	dcn21_write(DCN21_DMCUB_CW_BASE(5), 0x65000000u);
+	dcn21_write(DCN21_DMCUB_CW_TOP(5), DCN21_DMCUB_WINDOW_ENABLE
+		| ((0x65000000u + kTraceBytes) & DCN21_DMCUB_TOP_MASK));
+	dcn21_write(DCN21_DMCUB_REGION5_OFFSET, (uint32)at);
+	dcn21_write(DCN21_DMCUB_REGION5_OFFSET_HIGH, (uint32)(at >> 32));
+	dcn21_write(DCN21_DMCUB_REGION5_TOP, DCN21_DMCUB_WINDOW_ENABLE
+		| ((kTraceBytes - 1) & DCN21_DMCUB_TOP_MASK));
+	at = dmcub + stateAt;
+	dcn21_write(DCN21_DMCUB_CW_OFFSET(6), (uint32)at);
+	dcn21_write(DCN21_DMCUB_CW_OFFSET_HIGH(6), (uint32)(at >> 32));
+	dcn21_write(DCN21_DMCUB_CW_BASE(6), 0x66000000u);
+	dcn21_write(DCN21_DMCUB_CW_TOP(6), DCN21_DMCUB_WINDOW_ENABLE
+		| ((0x66000000u + kFwStateBytes) & DCN21_DMCUB_TOP_MASK));
+	// setup_outbox0(), setup_mailbox(), setup_out_mailbox() (uncached).
+	dcn21_write(DCN21_DMCUB_OUTBOX0_BASE, 0xa0000000u + kTraceEntryOffset);
+	dcn21_write(DCN21_DMCUB_OUTBOX0_SIZE, kTraceBytes - kTraceEntryOffset);
+	dcn21_write(DCN21_DMCUB_INBOX1_BASE, 0x80000000u);
+	dcn21_write(DCN21_DMCUB_INBOX1_SIZE, kRingBytes);
+	dcn21_write(DCN21_DMCUB_OUTBOX1_BASE, 0x80000000u + kRingBytes);
+	dcn21_write(DCN21_DMCUB_OUTBOX1_SIZE, kMailboxBytes - kRingBytes);
+	// enable_dmub_boot_options() and skip_dmub_panel_power_sequence(false):
+	// SCRATCH14 0 in the trace.
+	dcn21_write(DCN21_DMCUB_SCRATCH14, 0);
+	// dmub_dcn20_reset_release(): DMUIF out of reset, SCRATCH15 = PSP
+	// version & 0x001100ff (0 in the trace), ENABLE + TRACEPORT_EN, then
+	// SOFT_RESET 0.
+	dcn21_update(DCN21_MMHUBBUB_SOFT_RESET, DCN21_DMUIF_SOFT_RESET, 0);
+	dcn21_write(DCN21_DMCUB_SCRATCH15, 0);
+	dcn21_update(DCN21_DMCUB_CNTL,
+		DCN21_DMCUB_ENABLE | DCN21_DMCUB_TRACEPORT_EN,
+		DCN21_DMCUB_ENABLE | DCN21_DMCUB_TRACEPORT_EN);
+	dcn21_update(DCN21_DMCUB_CNTL, DCN21_DMCUB_SOFT_RESET, 0);
+	// dm_dmub_hw_init() then waits for the firmware (dmub_srv_wait_for_
+	// auto_load): SCRATCH0 bits 0 and 1 (the trace reads 0x3 at once).
 	bool ready = dcn21_wait_set(DCN21_DMCUB_SCRATCH0, 1u, 100000);
 	dcn_marker_clear();
 	HEADLOG("dmub_hw_init: %s (cntl 0x%08" B_PRIx32 " scratch0 0x%08" B_PRIx32

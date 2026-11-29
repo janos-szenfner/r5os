@@ -81,3 +81,23 @@ r5_dcn21_early_log(radeon_info& info, const char* stage)
 	dprintf("radeon_hd: dcn early: %s took %" B_PRId64 " us\n", stage,
 		system_time() - start);
 }
+
+
+// R5-DCN-BISECT (docs/DISPLAY-DCN.md, round 7): the same probe as the boot
+// loader, the kernel and the PCI bus manager, at each step of radeon_hd up
+// to the first DCN read. Off unless the settings say dcn_bisect true.
+#include <r5_dcn_bisect.h>
+
+static int32 sDcnBisectState;
+static bool sDcnBisectDead;
+static uint32 sDcnBisectLocation;
+
+
+void
+r5_dcn21_bisect(const char* where)
+{
+#if defined(__x86_64__)
+	r5_dcn_bisect_kernel(where, &sDcnBisectState, &sDcnBisectDead,
+		&sDcnBisectLocation);
+#endif
+}

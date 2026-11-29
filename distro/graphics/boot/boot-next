@@ -531,6 +531,101 @@ if [ "$1" = dcndmub ] || { [ -z "$1" ] && [ -f "$file" ] \
 	exit 0
 fi
 
+# Display round 7 stick plan (docs/DISPLAY-DCN.md, round 7):
+# Boot 0 runs with defaults (no settings file): the CONFIG_MEMSIZE read that
+# hit the display block is skipped, the loader bisect points always run.
+# "boot-next dcn7" saves boot 0 and then runs 3 opt-in boots:
+#   boot 1: proof + bisect - dcn_bisect true + memsize_read true (old read)
+#   boot 2: step 2 DVI DPG picture (dcn_hdmi_modeset true)
+#   boot 3: step 2+3 real HDMI + VRAM plane + DMUB start (dcn_dmub_hw_init)
+# Then the settings file is removed. Saved in ~/dcn7/boot<n>.txt.
+if [ "$1" = dcn7 ] || { [ -z "$1" ] && [ -f "$file" ] \
+		&& grep -q '^dcn_r7_boot' "$file"; }; then
+	d7=$home/dcn7
+	mkdir -p "$d7" "$(dirname "$file")"
+	if [ "$1" = dcn7 ]; then
+		cur=0
+		next=1
+	else
+		cur=$(sed -n 's/^dcn_r7_boot[[:space:]]*\([123]\).*/\1/p' \
+			"$file" | head -n 1)
+		case $cur in
+		1) next=2 ;;
+		2) next=3 ;;
+		3) next=done ;;
+		*)
+			echo "FAIL dcn7: unknown boot '$cur' in $file"
+			exit 1
+			;;
+		esac
+	fi
+	grep -E 'R5 dcn bisect|radeon_hd: dcn|CONFIG_MEMSIZE|GFX9 scratch|PSP first-pass|PSP green_sardine_dmcub|PSP DMUB' \
+		"${R5_SYSLOG:-/var/log/syslog}" > "$d7/boot$cur.txt" 2>/dev/null
+	echo "boot-next: saved $(wc -l < "$d7/boot$cur.txt") lines in" \
+		"$d7/boot$cur.txt"
+	rm -f "$file"
+	label=
+	case $next in
+	1)
+		label="proof + bisect (old CONFIG_MEMSIZE read, all probes)"
+		{
+			echo "dcn_bisect true"
+			echo "memsize_read true"
+			echo "dcn_r7_boot 1"
+		} > "$file"
+		;;
+	2)
+		label="step-2 (DVI DPG modeset)"
+		{
+			echo "dcn_hdmi_modeset true"
+			echo "dcn_dmub_allow_vbios true"
+			echo "dcn_r7_boot 2"
+		} > "$file"
+		;;
+	3)
+		label="step-2+3 (real HDMI AVI + VRAM plane) + DMUB start"
+		{
+			echo "dcn_hdmi_modeset true"
+			echo "dcn_hdmi_signal true"
+			echo "dcn_hdmi_plane true"
+			echo "dcn_dmub_allow_vbios true"
+			echo "dcn_dmub_hw_init true"
+			echo "dcn_r7_boot 3"
+		} > "$file"
+		;;
+	done)
+		if [ -f "$file" ]; then
+			echo "FAIL dcn7: $file is still there"
+			exit 1
+		fi
+		;;
+	esac
+	echo "$next" > "$d7/next"
+	if [ -n "$label" ]; then
+		echo "boot-next: next boot is dcn7 boot $next ($label)"
+	else
+		echo "boot-next: dcn7 done, settings file removed"
+	fi
+	echo "boot-next: settings file $file"
+	if [ "${BOOT_NEXT_YES:-1}" = 0 ] || [ "$next" = done ]; then
+		echo PASS
+		exit 0
+	fi
+	printf 'boot-next: restart? [y] '
+	read ans
+	if [ "$ans" != y ]; then
+		echo "FAIL not restarted (the settings are written)"
+		exit 1
+	fi
+	echo PASS
+	sync
+	if ! shutdown -r; then
+		echo "FAIL shutdown -r did not start"
+		exit 1
+	fi
+	exit 0
+fi
+
 # Display round 6 stick plan (docs/DISPLAY-DCN.md, round 6):
 # Boot 0 runs with defaults (no settings file), testing variant (b)
 # (dcn_psp_dmub_first true) + 0xDEADBEEF + DC_PINSTRAPS + step 1/2a.

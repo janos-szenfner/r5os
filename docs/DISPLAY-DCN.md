@@ -327,6 +327,68 @@ The first 5625U stick of this PR (commit `2b017df33a`, syslog in `R5OS-hdmi/gene
   - **Comparison:** air/OS keeps one `Screen` and stores all monitors in `DisplayLayout` (backed by `B_DISPLAY_OUTPUT_*` accelerant hooks), whereas PR #4712 uses Haiku's native multi-`Screen` `VirtualScreen` model (`BScreen::SetToNext()`). Once Step 3 lands a real HDMI scanout, the pieces worth adopting from air/OS into R5's `VirtualScreen` / Display settings page (preserving R5's `BScreenArrangement` / `r5_screen_draw()` contract) are: (1) overlap separation and origin normalization (`DisplayLayout::_Separate()` / `_Normalize()`), (2) per-monitor persistence keyed by EDID (`DisplayLayout::MakeKey()`), (3) clamping the cursor to the union of monitor rectangles (`DisplayLayout::Region()` in `InputServer`, solving the dead-corner limit noted above), (4) moving/rescuing windows on layout change, and (5) drag-to-arrange tiles in the Display page. Not ported in Round 2 while DMU register bring-up is in progress.
 - **Isolation.** Until the registers answer, the gate keeps every DCN write away. Step 4 writes no DCN register (its second screen is memory), so the same cause cannot reach it.
 
+## Round 7: where the DMU closes (29 Nov 2026)
+
+### The Linux proof
+
+Arch Linux 7.2.11 with `modprobe.blacklist=amdgpu` read BAR5 through sysfs before amdgpu loaded (`generated/hdmi-logs/round-7-linux/before.txt`): `DC_PINSTRAPS 0x00008000`, `OTG0_CONTROL 0x80011301`, `DMCUB_CNTL 0x00020000`, `DENTIST_DISPCLK_CNTL 0x141f1414`. The firmware hands over a DMU that answers. The mmiotrace of amdgpu's init (`generated/linux-live/out/trace.txt`, 146 818 BAR5 accesses) shows no step that opens it: amdgpu's first DMU accesses are reads that answer at once, `D1VGA_CONTROL` and `HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION` at 64.54 s (`gmc_v9_0_get_vbios_fb_size()`), then `CC_DC_PIPE_DIS` and `DC_PINSTRAPS` at 70.89 s after 16 PSP commands.
+
+### The cause in the source
+
+R5's first access to the DMU range was not a DCN read. In `radeon_hd_init()` (`distro/graphics/src/add-ons/kernel/drivers/graphics/radeon_hd/radeon_hd.cpp`) every chip from Tahiti on reads `CONFIG_MEMSIZE_TAHITI`, defined in `radeon_hd.h` as `0x03de`. `read32()` takes a byte offset, so this is a 32-bit read at byte `0x3de`:
+
+- it is misaligned; the CPU splits it into two bus reads, at `0x3dc` and `0x3e0`;
+- `0x3dc` is a hole in DMU segment 1 (no register in Linux v6.12 `dcn_2_1_0_offset.h`), and `0x3e0` is `D3VGA_CONTROL` (`mmD3VGA_CONTROL 0x0038`, `BASE_IDX 1`, DMU base `0xc0`);
+- it took 278 ms on every 5625U boot (`radeon_hd_init: called` at 6.236 s, the `CONFIG_MEMSIZE 4294967295 MB ignored` line at 6.514 s), two of the 139 ms completion timeouts seen on every later DMU read;
+- the value was always `0xffffffff` and ignored; the W46 note that it read `0x3fffff` was `0xffffffff >> 10`.
+
+Linux never touches `0x3dc` or `0x3e0` before DC; it reads `RCC_CONFIG_MEMSIZE` in NBIO (`nbio_v7_0_get_memsize()`, byte `0x378c`, `0x200` in the trace).
+
+**Most likely cause:** this misaligned read into a hole of the DMU window leaves the DMU register interface not answering, and every later DMU read times out. It is the first DMU-range access R5 makes, it is the only one Linux does not make, and its timing matches. Not yet proven on hardware: boot 1 of the round 7 stick (below) proves or rules it out.
+
+**Fix (radeon_hd only, no shared code):** on DCN parts (`!radeon_hd_uses_dce()`) the read is skipped; DCE parts keep it. Nothing else changes, because the value was ignored. `memsize_read true` in the radeon_hd settings brings the old read back for the proof boot. A real `RCC_CONFIG_MEMSIZE` read is not added: it would set `graphics_memory_size` to 512 MiB and change the VRAM hole setup of the GFX9 path.
+
+### The bisect probe (read only)
+
+If the fix does not open the DMU, one boot names the step that closes it. `distro/kernel/headers/private/kernel/r5_dcn_bisect.h` reads `MP1_C2PMSG_90` (control, always answers) and `DC_PINSTRAPS`, and stops reading `DC_PINSTRAPS` after its first all-ones value (one timeout per module, not per point). It only probes the DCN 2.1 rows of the radeon_hd table (`0x15e7`, `0x1636`, `0x1638`, `0x164c`). Lines start with `R5 dcn bisect:`.
+
+| Point | Where | Gate |
+|---|---|---|
+| `loader start`, `after text console`, `before main` | `efi/start.cpp efi_main()` | always (DCN 2.1 only) |
+| `before gop setmode`, `after gop setmode` | `efi/video.cpp platform_switch_to_logo()` | always |
+| `before kernel` | `efi/start.cpp platform_start_kernel()`, before `debug_cleanup()`; all loader samples are printed here | always |
+| `kernel before acpi` | `cpu.cpp cpu_init_post_vm()` | `dcn_bisect true` |
+| `pci before scan`, `pci after scan`, `pci after bars` | `pci.cpp PCI::InitBus()` | `dcn_bisect true` |
+| `kernel before cpu modules`, `kernel after cpu modules` | `cpu.cpp cpu_init_post_modules()` | `dcn_bisect true` |
+| `poll` every 100 ms until the first all-ones or 30 s | kernel daemon from `cpu_init_post_modules()` | `dcn_bisect true` |
+| `radeon init_hardware`, `radeon init before/after pci command`, `after mmio map`, `after memsize and fb map`, `after atombios`, `after thermal`, `after doorbell and holes` | `driver.cpp`, `radeon_hd.cpp` | `dcn_bisect true` |
+
+The loader and the early kernel find the GPU through PCI configuration mechanism 1 (ports `0xcf8`/`0xcfc`, segment 0), because the PCI bus manager is not up yet. The loader reads only while the GPU's memory decode is on. The poll's first all-ones time, set against the syslog, names the driver that was starting. The loader points have no setting because they run before the settings are loaded; they cost one 139 ms read per boot when the DMU is closed, nothing when it answers. The whole probe is marked `R5-DCN-BISECT` and is removed once the cause is confirmed.
+
+### DMUB start, Linux and R5
+
+The trace gives amdgpu's `dmub_srv_hw_init()` for firmware the PSP loaded (Linux v6.12 `dmub_srv.c`, `dmub_dcn20.c`), all `BASE_IDX 2`; full list in `generated/hdmi-logs/round-7-linux/amdgpu-dmub-start.txt`.
+
+| Step | Linux (trace values) | R5 before round 7 | R5 round 7 (`dcn21_dmub_hw_init()`, `dcn_dmub_hw_init true`) |
+|---|---|---|---|
+| `dmub_dcn20_reset()` | `DMCUB_CNTL` SOFT_RESET 1, ENABLE 0; `MMHUBBUB_SOFT_RESET 0x100`; inbox/outbox pointers and `SCRATCH0` 0 | pointers 0 only | same as Linux |
+| CW2 data | all 0 (empty) | not set | same |
+| CW3 VBIOS | offset `0x8_2febd900`, base `0x63000000`, top `0x8300d800` (55 296 bytes) | not set | VBIOS copied into VRAM, offset `fb_offset + vram offset`, same base and top rule |
+| REGION4 mailbox | offset, top `0x80003fff` (16 KiB, firmware 1.1 has no cached inbox) | not set | same |
+| CW5 / REGION5 trace buffer | base `0x65000000`, top `0x85000440`; REGION5 top `0x8000043f` | not set | same |
+| CW6 firmware state | base `0x66000000`, top `0x86001200` | not set | same |
+| OUTBOX0 | base `0xa0000010`, size `0x430` | not set | same |
+| INBOX1 / OUTBOX1 | `0x80000000`/`0x2000`, `0x80002000`/`0x2000` | not set | same |
+| boot options | `SCRATCH14 0` | not set | same |
+| `dmub_dcn20_reset_release()` | `MMHUBBUB_SOFT_RESET 0`, `SCRATCH15 0`, `DMCUB_CNTL 0x20000 -> 0xb0000 -> 0x90000` | cleared bit 31 as "soft reset" | `DCN21_DMCUB_SOFT_RESET` is bit 17 (`dcn_2_1_0_sh_mask.h`); ENABLE + TRACEPORT_EN, then SOFT_RESET 0 |
+| wait | `SCRATCH0` reads `0x3` at once | bit 0, 100 ms | bit 0, 100 ms |
+
+Deliberate differences: R5 does not send the `GPINT` stop (the firmware is in reset when this runs, `in_reset` is 1 in the trace too), and the four buffers sit in one 4 KiB-aligned VRAM block instead of Linux's layout. The trace buffer and firmware state sizes are the trace's, not computed from the firmware header (`dmub_srv_calc_region_info()`).
+
+### HDMI enable, Linux reference
+
+amdgpu drives `HDMI-A-1` on OTG1 and DIG1 at 1080p60 (`OTG1_OTG_H_TOTAL 0x897`, `V_TOTAL 0x464`), after the eDP panel on OTG0/DIG0. The order of the DIG writes (`generated/hdmi-logs/round-7-linux/amdgpu-hdmi-writes.txt`): audio (`AFMT_CNTL 0x1`, ACR), OTG1 clock and timing, `ODM1_OPTC_DATA_SOURCE_SELECT 0xf100`, `OTG1_OTG_CONTROL 0x80000301`, `DIG1_DIG_FE_CNTL 0x1`, `DIG1_DIG_BE_CNTL 0x30000` (mode 3, HDMI), `DIG_FE_CNTL 0x11 -> 0x111`, `DIG1_HDMI_CONTROL 0x10019`, the info frames (AVI header `0xd0282`), `HDMI_GENERIC_PACKET_CONTROL0 0x3`, `DIG_BE_CNTL 0x30200 -> 0x10030000 -> 0x10030200`, `AFMT_CNTL 0x101`. R5's step 2 uses the same mode value (`DCN21_DIG_MODE_HDMI 3`) and front-end select (`1 << dig`, `0x200` for DIG1). The transmitter itself is a VBIOS table in both. A value-by-value check of steps 2 and 3 against this list needs registers that answer, so it waits for the stick.
+
 ## DP over USB-C, next
 
 The 5625U exposes two external DisplayPort outputs (`DP-1`, `DP-2`) over its USB-C ports in addition to `HDMI-A-1` (confirmed by Arch Linux live USB in Round 3). Step 1 (`dcn_display.cpp`) now logs external `VIDEO_CONNECTOR_DP` connectors with their VBIOS HPD and I2C/AUX records without touching AUX, link training, or modeset. Once HDMI works, DP over USB-C builds on the same DCN 2.1 pipes (HUBP → DPP → MPC → OPP → OPTC → DIG) and adds four DP-specific pieces (all MIT in Linux `v6.12` under `drivers/gpu/drm/amd/display/`):

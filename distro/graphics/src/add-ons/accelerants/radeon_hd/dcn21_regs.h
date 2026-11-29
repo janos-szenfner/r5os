@@ -273,8 +273,34 @@
 #define DCN21_DMCUB_OUTBOX1_RPTR		0x3289u
 #define DCN21_DMCUB_SCRATCH0			0x328du
 #define DCN21_DMCUB_CNTL				0x32a0u
+// dcn_2_1_0_sh_mask.h DMCUB_CNTL: ENABLE 0x10000, SOFT_RESET 0x20000,
+// TRACEPORT_EN 0x80000. Round 6 had SOFT_RESET at bit 31 (wrong; the
+// mmiotrace shows 0x20000 -> 0xb0000 -> 0x90000, round 7).
 #define DCN21_DMCUB_ENABLE				(1u << 16)
-#define DCN21_DMCUB_SOFT_RESET			(1u << 31)
+#define DCN21_DMCUB_SOFT_RESET			(1u << 17)
+#define DCN21_DMCUB_TRACEPORT_EN		(1u << 19)
+// dmub_srv_hw_init() windows (dcn_2_1_0_offset.h, all BASE_IDX 2).
+#define DCN21_DMCUB_REGION4_OFFSET		0x3240u
+#define DCN21_DMCUB_REGION4_OFFSET_HIGH	0x3241u
+#define DCN21_DMCUB_REGION5_OFFSET		0x3242u
+#define DCN21_DMCUB_REGION5_OFFSET_HIGH	0x3243u
+#define DCN21_DMCUB_REGION4_TOP			0x324bu
+#define DCN21_DMCUB_REGION5_TOP			0x324cu
+// CW n: base 0x3251 + (n - 2), top 0x3259 + (n - 2),
+// offset 0x3263 + 2 * (n - 2), offset high + 1.
+#define DCN21_DMCUB_CW_BASE(n)			(0x3251u + (n) - 2u)
+#define DCN21_DMCUB_CW_TOP(n)			(0x3259u + (n) - 2u)
+#define DCN21_DMCUB_CW_OFFSET(n)		(0x3263u + 2u * ((n) - 2u))
+#define DCN21_DMCUB_CW_OFFSET_HIGH(n)	(0x3264u + 2u * ((n) - 2u))
+#define DCN21_DMCUB_TOP_MASK			0x1fffffffu
+#define DCN21_DMCUB_WINDOW_ENABLE		0x80000000u
+#define DCN21_DMCUB_OUTBOX0_BASE		0x3282u
+#define DCN21_DMCUB_OUTBOX0_SIZE		0x3283u
+#define DCN21_DMCUB_SCRATCH14			0x329bu
+#define DCN21_DMCUB_SCRATCH15			0x329cu
+// MMHUBBUB_SOFT_RESET 0x0343 BASE_IDX 2, DMUIF_SOFT_RESET 0x100.
+#define DCN21_MMHUBBUB_SOFT_RESET		0x0343u
+#define DCN21_DMUIF_SOFT_RESET			(1u << 8)
 
 
 #endif	// DCN21_REGS_H

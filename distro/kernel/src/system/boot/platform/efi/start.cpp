@@ -50,6 +50,84 @@ efi_handle kImage;
 
 static uint32 sBootOptions;
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+// R5-DCN-BISECT (docs/DISPLAY-DCN.md, round 7): is the display block of a
+// DCN 2.1 GPU readable at each loader step? Reads only. The samples are
+// kept and printed again just before the kernel starts, because the first
+// ones are taken before the loader's syslog buffer exists.
+#if defined(__x86_64__)
+#include <r5_dcn_bisect.h>
+
+struct r5_loader_dcn_point {
+	const char*				where;
+	r5_dcn_bisect_sample	sample;
+	uint32					command;
+};
+
+static r5_loader_dcn_point sDcnPoints[8];
+static uint32 sDcnPointCount;
+static int32 sDcnState;
+	// 0 not searched, 1 found, -1 no DCN 2.1 GPU
+static uint64 sDcnBar;
+static uint8 sDcnBus;
+static uint8 sDcnDevice;
+static bool sDcnDead;
+
+
+extern "C" void
+r5_loader_dcn_bisect(const char* where)
+{
+	if (sDcnState < 0)
+		return;
+	if (sDcnState == 0) {
+		if (!r5_dcn_bisect_find(&sDcnBus, &sDcnDevice)) {
+			sDcnState = -1;
+			return;
+		}
+		sDcnState = 1;
+	}
+	// The BAR is read again at each point: the firmware may move it.
+	uint32 command = 0;
+	sDcnBar = r5_dcn_bisect_config(sDcnBus, sDcnDevice, &command);
+	if (sDcnBar == 0)
+		command = 0;
+	// Boot services keep physical memory, including the BARs, identity
+	// mapped (UEFI 2.x, 2.3.4 x64 platforms). Without memory decode the
+	// read would not reach the GPU, so it is not done.
+	r5_dcn_bisect_sample sample = { 0xffffffff, 0xffffffff, true };
+	if ((command & 0x2) != 0)
+		sample = r5_dcn_bisect_read((const uint8*)(addr_t)sDcnBar, &sDcnDead);
+	if (sDcnPointCount < sizeof(sDcnPoints) / sizeof(sDcnPoints[0])) {
+		sDcnPoints[sDcnPointCount].where = where;
+		sDcnPoints[sDcnPointCount].sample = sample;
+		sDcnPoints[sDcnPointCount].command = command;
+		sDcnPointCount++;
+	}
+}
+
+
+static void
+r5_loader_dcn_bisect_report()
+{
+	if (sDcnState <= 0)
+		return;
+	for (uint32 i = 0; i < sDcnPointCount; i++) {
+		const r5_loader_dcn_point& point = sDcnPoints[i];
+		dprintf("R5 dcn bisect: loader %s: bar 0x%" B_PRIx64 " bus %u cmd 0x%"
+			B_PRIx32 " pinstraps 0x%08" B_PRIx32 "%s mp1 0x%08" B_PRIx32 "\n",
+			point.where, sDcnBar, sDcnBus, point.command & 0xffff,
+			point.sample.pinstraps, point.sample.skipped ? " (not read)" : "",
+			point.sample.mp1);
+	}
+}
+#else
+extern "C" void r5_loader_dcn_bisect(const char*) {}
+static void r5_loader_dcn_bisect_report() {}
+#endif
+// SPDX-SnippetEnd
+
 extern "C" int main(stage2_args *args);
 extern "C" void _start(void);
 extern "C" void efi_enter_kernel(uint64 pml4, uint64 entry_point, uint64 stack);
@@ -195,6 +273,12 @@ platform_start_kernel(void)
 	dprintf("  data: %#" B_PRIx64 ", %#" B_PRIx64 "\n", dataRegion.start, dataRegion.size);
 	dprintf("  entry: %#lx\n", kernelEntry);
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_loader_dcn_bisect("before kernel");
+	r5_loader_dcn_bisect_report();
+	// SPDX-SnippetEnd
 	debug_cleanup();
 
 	arch_mmu_init();
@@ -245,9 +329,19 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 	kBootServices = systemTable->BootServices;
 	kRuntimeServices = systemTable->RuntimeServices;
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_loader_dcn_bisect("start");
+	// SPDX-SnippetEnd
 	call_ctors();
 
 	console_init();
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_loader_dcn_bisect("after text console");
+	// SPDX-SnippetEnd
 	serial_init();
 	serial_enable();
 
@@ -264,6 +358,11 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 	timer_init();
 	smp_init();
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_loader_dcn_bisect("before main");
+	// SPDX-SnippetEnd
 	main(&args);
 
 	return EFI_SUCCESS;

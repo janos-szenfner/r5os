@@ -874,6 +874,11 @@ publish_devices(void)
 extern "C" status_t
 init_hardware(void)
 {
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init_hardware");
+	// SPDX-SnippetEnd
 	TRACE("%s\n", __func__);
 
 	status_t status = get_module(B_PCI_MODULE_NAME, (module_info**)&gPCI);

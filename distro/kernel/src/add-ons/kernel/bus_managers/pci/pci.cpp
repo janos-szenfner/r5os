@@ -32,6 +32,27 @@
 #include "pci_info.h"
 #include "pci_private.h"
 #include "pci.h"
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+#include <r5_dcn_bisect.h>
+
+// R5-DCN-BISECT (docs/DISPLAY-DCN.md, round 7), reads only, off unless the
+// radeon_hd settings say dcn_bisect true.
+static int32 sDcnBisectState;
+static bool sDcnBisectDead;
+static uint32 sDcnBisectLocation;
+
+
+static void
+r5_pci_dcn_bisect(const char* where)
+{
+#if defined(__x86_64__)
+	r5_dcn_bisect_kernel(where, &sDcnBisectState, &sDcnBisectDead,
+		&sDcnBisectLocation);
+#endif
+}
+// SPDX-SnippetEnd
 
 
 #define TRACE_CAP(x...) dprintf(x)
@@ -619,13 +640,30 @@ PCI::InitBus(PCIBus *bus)
 		_FixupDevices(bus->domain, 0);
 	}
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	// After the ACPI namespace (_INI, _CRS), before the bus scan.
+	r5_pci_dcn_bisect("pci before scan");
+// SPDX-SnippetEnd
 	_DiscoverBus(bus);
 	_ConfigureBridges(bus);
 	ClearDeviceStatus(bus, false);
 	_RefreshDeviceInfo(bus);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	// After the scan, the bridges and the BAR sizing reads.
+	r5_pci_dcn_bisect("pci after scan");
+// SPDX-SnippetEnd
 	_ReserveBARs(bus);
 	_AssignBARs(bus);
 	_RefreshDeviceInfo(bus);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	r5_pci_dcn_bisect("pci after bars");
+// SPDX-SnippetEnd
 }
 
 

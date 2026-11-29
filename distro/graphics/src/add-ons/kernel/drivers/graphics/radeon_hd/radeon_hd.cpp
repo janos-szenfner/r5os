@@ -830,11 +830,21 @@ radeon_hd_init(radeon_info &info)
 		"Radeon %s 1002:%" B_PRIX32 "\n", __func__, info.id,
 		radeon_chip_name[info.chipsetID], info.pciID);
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init before pci command");
+	// SPDX-SnippetEnd
 	// Enable response in I/O, memory space. Enable bus mastering
 	uint32 pciConfig = get_pci_config(info.pci, PCI_command, 2);
 	pciConfig |= PCI_command_io | PCI_command_memory | PCI_command_master;
 	set_pci_config(info.pci, PCI_command, 2, pciConfig);
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init after pci command");
+	// SPDX-SnippetEnd
 	// *** Map shared info
 	AreaKeeper sharedCreator;
 	info.shared_area = sharedCreator.Create("radeon hd shared info",
@@ -877,6 +887,11 @@ radeon_hd_init(radeon_info &info)
 	}
 	mmioMapper.Detach();
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init after mmio map");
+	// SPDX-SnippetEnd
 	// *** Populate frame buffer information
 	if (info.chipsetID >= RADEON_TAHITI) {
 // SPDX-SnippetBegin
@@ -884,7 +899,33 @@ radeon_hd_init(radeon_info &info)
 // SPDX-License-Identifier: MIT
 		// Tahiti+ stores this in MB. Raven leaves the register at
 		// 0x3fffff, which prints as 4194303 MB. Treat that as unknown.
-		uint32 memMb = read32(info.registers + CONFIG_MEMSIZE_TAHITI);
+		//
+		// On DCN parts this read is skipped (docs/DISPLAY-DCN.md, round 7).
+		// CONFIG_MEMSIZE_TAHITI is byte 0x3de: a 32-bit read there is
+		// misaligned and spans 0x3dc, a hole in the DMU segment 1 window,
+		// and 0x3e0, D3VGA_CONTROL (Linux v6.12 dcn_2_1_0_offset.h,
+		// mmD3VGA_CONTROL 0x0038 BASE_IDX 1, DMU base 0xc0). It was R5's
+		// first access to the display block, it took two bus timeouts, and
+		// from then on every DCN register read 0xffffffff. Linux reads
+		// RCC_CONFIG_MEMSIZE (NBIO, byte 0x378c, nbio_v7_0_get_memsize())
+		// and never touches 0x3dc. The value was always 0xffffffff here
+		// and ignored, so skipping it changes nothing else. The setting
+		// "memsize_read true" brings the old read back, for the proof boot.
+		bool readMemsize = radeon_hd_uses_dce(info.chipsetID);
+		if (!readMemsize) {
+			void* settings = load_driver_settings("radeon_hd");
+			readMemsize = get_driver_boolean_parameter(settings,
+				"memsize_read", false, true);
+			unload_driver_settings(settings);
+		}
+		uint32 memMb = 0xffffffff;
+		if (readMemsize)
+			memMb = read32(info.registers + CONFIG_MEMSIZE_TAHITI);
+		else {
+			ERROR("%s: R5 radeon_hd: CONFIG_MEMSIZE not read on DCN"
+				" (byte 0x%x is in the display block)\n", __func__,
+				CONFIG_MEMSIZE_TAHITI);
+		}
 		if (memMb == 0 || memMb > 65536) {
 			TRACE("%s: R5 radeon_hd: CONFIG_MEMSIZE %" B_PRIu32
 				" MB ignored\n", __func__, memMb);
@@ -1139,6 +1180,11 @@ radeon_hd_init(radeon_info &info)
 	strlcpy(info.shared_info->chipsetName,
 		radeon_chip_name[info.chipsetID], MAX_NAME_LENGTH);
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init after memsize and fb map");
+	// SPDX-SnippetEnd
 	// *** AtomBIOS mapping
 	// First we try an active bios read
 	status_t biosStatus = radeon_hd_getbios(info);
@@ -1193,6 +1239,11 @@ radeon_hd_init(radeon_info &info)
 	info.shared_info->has_rom = (biosStatus == B_OK) ? true : false;
 	info.shared_info->rom_area = (biosStatus == B_OK) ? info.rom_area : -1;
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init after atombios");
+	// SPDX-SnippetEnd
 	// *** Pull active monitor VESA EDID from boot loader
 	edid1_info* edidInfo
 		= (edid1_info*)get_boot_item(EDID_BOOT_INFO, NULL);
@@ -1217,6 +1268,11 @@ radeon_hd_init(radeon_info &info)
 // SPDX-SnippetBegin
 // SPDX-SnippetCopyrightText: 2026 R5OS Contributors
 // SPDX-License-Identifier: MIT
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init after thermal");
+	// SPDX-SnippetEnd
 	radeon_map_doorbell(info);
 	if (!radeon_hd_uses_dce(info.chipsetID)) {
 		/* The PSP hole is whatever SETUP_TMR allocates. It is not
@@ -1249,6 +1305,11 @@ radeon_hd_init(radeon_info &info)
 			info.shared_info->vram_hole_offset[2],
 			info.shared_info->vram_hole_bytes[2]);
 	}
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	r5_dcn21_bisect("radeon init after doorbell and holes");
+	// SPDX-SnippetEnd
 	// Display (docs/DISPLAY-DCN.md): are the DCN registers readable before
 	// and after the GPU start? Reads only.
 	void r5_dcn21_early_log(radeon_info& info, const char* stage);

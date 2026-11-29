@@ -26,6 +26,11 @@
 #include <lock.h>
 #include <r5_power_profile.h>
 // SPDX-SnippetEnd
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+#include <r5_dcn_bisect.h>
+// SPDX-SnippetEnd
 #include <arch/cpu.h>
 #include <arch/system_info.h>
 
@@ -61,6 +66,84 @@ static mutex sPowerProfileLock = MUTEX_INITIALIZER("power profile");
 
 static spinlock sSetCpuLock;
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+// R5-DCN-BISECT (docs/DISPLAY-DCN.md, round 7), reads only, off unless the
+// radeon_hd settings say dcn_bisect true.
+static int32 sDcnBisectState;
+static bool sDcnBisectDead;
+static uint32 sDcnBisectLocation;
+
+
+static void
+r5_cpu_dcn_bisect(const char* where)
+{
+#if defined(__x86_64__)
+	r5_dcn_bisect_kernel(where, &sDcnBisectState, &sDcnBisectDead,
+		&sDcnBisectLocation);
+#endif
+}
+
+
+#if defined(__x86_64__)
+// After the fixed points, DC_PINSTRAPS is read every 100 ms (kernel daemon)
+// until it reads all-ones once, or for 30 s. The time of the first all-ones
+// read, set against the syslog, names the driver that was starting then.
+static volatile const uint8* sDcnPollRegisters;
+static int32 sDcnPollCount;
+static bigtime_t sDcnPollLastGood;
+static bool sDcnPollDone;
+
+
+static void
+r5_cpu_dcn_poll(void*, int)
+{
+	if (sDcnPollDone)
+		return;
+	uint32 value = *(volatile const uint32*)(sDcnPollRegisters
+		+ R5_DCN_BISECT_PINSTRAPS);
+	bigtime_t now = system_time();
+	if (value == 0xffffffff) {
+		sDcnPollDone = true;
+		dprintf("R5 dcn bisect: poll: pinstraps all-ones at %" B_PRId64
+			" us, last good read at %" B_PRId64 " us\n", now,
+			sDcnPollLastGood);
+		return;
+	}
+	sDcnPollLastGood = now;
+	if (++sDcnPollCount >= 300) {
+		sDcnPollDone = true;
+		dprintf("R5 dcn bisect: poll: pinstraps 0x%08" B_PRIx32
+			" still answers at %" B_PRId64 " us\n", value, now);
+	}
+}
+
+
+static void
+r5_cpu_dcn_poll_start()
+{
+	if (sDcnBisectState <= 0 || sDcnBisectDead)
+		return;
+	uint32 command = 0;
+	uint64 bar = r5_dcn_bisect_config((uint8)(sDcnBisectLocation >> 8),
+		(uint8)sDcnBisectLocation, &command);
+	if (bar == 0 || (command & 0x2) == 0)
+		return;
+	void* registers = NULL;
+	if (map_physical_memory("r5 dcn bisect poll", (phys_addr_t)bar,
+			R5_DCN_BISECT_BAR_MIN, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA,
+			&registers) < 0)
+		return;
+	sDcnPollRegisters = (volatile const uint8*)registers;
+	sDcnPollLastGood = system_time();
+	if (register_kernel_daemon(r5_cpu_dcn_poll, NULL, 1) == B_OK)
+		dprintf("R5 dcn bisect: poll: every 100 ms from %" B_PRId64 " us\n",
+			sDcnPollLastGood);
+}
+#endif
+// SPDX-SnippetEnd
+
 
 status_t
 cpu_init(kernel_args *args)
@@ -79,7 +162,14 @@ cpu_init_percpu(kernel_args *args, int curr_cpu)
 status_t
 cpu_init_post_vm(kernel_args *args)
 {
-	return arch_cpu_init_post_vm(args);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	status_t status = arch_cpu_init_post_vm(args);
+	// Before the device manager: no ACPI method and no PCI driver ran yet.
+	r5_cpu_dcn_bisect("kernel before acpi");
+	return status;
+// SPDX-SnippetEnd
 }
 
 
@@ -157,8 +247,21 @@ cpu_init_post_modules(kernel_args *args)
 	if (result != B_OK)
 		return result;
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	r5_cpu_dcn_bisect("kernel before cpu modules");
+// SPDX-SnippetEnd
 	load_cpufreq_module();
 	load_cpuidle_module();
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	r5_cpu_dcn_bisect("kernel after cpu modules");
+#if defined(__x86_64__)
+	r5_cpu_dcn_poll_start();
+#endif
+// SPDX-SnippetEnd
 // SPDX-SnippetBegin
 // SPDX-SnippetCopyrightText: 2026 R5OS Contributors
 // SPDX-License-Identifier: MIT

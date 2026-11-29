@@ -98,6 +98,9 @@ def install_kernel_sources() -> None:
         "src/system/boot/platform/efi/mmu.cpp",
         "src/system/boot/platform/efi/debug.cpp",
         "src/system/boot/platform/efi/start.cpp",
+        # R5: DCN 2.1 bisect probe, read only (docs/DISPLAY-DCN.md, round 7)
+        "headers/private/kernel/r5_dcn_bisect.h",
+        "src/system/boot/platform/efi/video.cpp",
         "src/system/kernel/debug/debug.cpp",
         # R5: AHCI fast empty-port reset and 64-bit DMA when CAP.S64A is set
         "src/add-ons/kernel/busses/scsi/ahci/ahci.c",

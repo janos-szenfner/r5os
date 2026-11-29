@@ -94,6 +94,8 @@ extern void radeon_hd_uninit(radeon_info& info);
 extern status_t r5_gfx9_kernel_load_dmub(radeon_info& info, uint32 flags,
 	uint32* _version, uint32* _pspStatus, uint32* _fenceSeen,
 	uint32* _alreadyRun);
+// R5-DCN-BISECT (dcn21_early.cpp, docs/DISPLAY-DCN.md round 7).
+extern void r5_dcn21_bisect(const char* where);
 // SPDX-SnippetEnd
 
 
