@@ -1189,6 +1189,17 @@ radeon_hd_init(radeon_info &info)
 	// First we try an active bios read
 	status_t biosStatus = radeon_hd_getbios(info);
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	// The disabled-ROM reads below write R600_BUS_CNTL, the AVIVO VGA
+	// controls and R600_ROM_CNTL, which land in the DCN block or in holes
+	// on a DCN chip. Linux soc15_read_disabled_bios() returns false there.
+	if (biosStatus != B_OK && radeon_hd_uses_dcn(info.chipsetID)) {
+		ERROR("%s: R5 radeon_hd: no AtomBIOS from VFCT or PCI ROM;"
+			" disabled-ROM read skipped on DCN\n", __func__);
+	} else
+// SPDX-SnippetEnd
 	if (biosStatus != B_OK) {
 		// If the active read fails, we try a disabled read
 		if (info.chipsetID >= RADEON_CAICOS)
@@ -1262,8 +1273,18 @@ radeon_hd_init(radeon_info &info)
 	TRACE("card(%" B_PRId32 "): %s completed successfully!\n",
 		info.id, __func__);
 
-	TRACE("card(%" B_PRId32 "): GPU thermal status: %" B_PRId32 "C\n",
-		info.id, radeon_thermal_query(info) / 1000);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+	int32 gpuTemp = radeon_thermal_query(info);
+	if (gpuTemp == -1) {
+		TRACE("card(%" B_PRId32 "): GPU thermal status: unknown\n",
+			info.id);
+	} else {
+		TRACE("card(%" B_PRId32 "): GPU thermal status: %" B_PRId32 "C\n",
+			info.id, gpuTemp / 1000);
+	}
+// SPDX-SnippetEnd
 
 // SPDX-SnippetBegin
 // SPDX-SnippetCopyrightText: 2026 R5OS Contributors
