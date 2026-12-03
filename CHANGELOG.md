@@ -9,6 +9,15 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-03 - XFS device capacity and root inode hardening
+
+- **Problem:** an XFS volume whose block count exceeded the backing device could be mounted, filesystem size arithmetic could overflow, root-inode initialization failure leaked the inode, and publish errors were replaced with an inaccurate status.
+- **What changed:**
+  - ported the RenkuOS XFS hardening: device capacity is checked with overflow-safe arithmetic, the root inode is owned until publication succeeds, and the real publish_vnode() error is preserved.
+  - This is a source port of the corresponding RenkuOS fix, with R5 snippet licensing/provenance markers.
+- **Limits:** the RenkuOS change was QEMU-tested there, but this R5 port has not had QEMU mount/corruption runtime testing yet; AMD64 compile coverage is limited to the kernel add-on.
+- **Tested:** AMD64 kernel add-on build with jam in a disposable configured tree; PR policy checks. No full image, boot, runtime filesystem, ARM64, or RISC-V test yet.
+
 ## 2026-12-03 - FAT volume labels keep their real name
 
 - **Problem:** the FAT driver turned a volume label into an 8.3 file name. Nine or more characters gained a dot after the eighth, and spaces were dropped. `RENKUDIAG` showed as `RENKUDIA.G`, and `mountvolume RENKUDIAG` then failed with "Volume not found".
