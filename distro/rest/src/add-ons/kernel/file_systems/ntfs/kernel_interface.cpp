@@ -6,6 +6,13 @@
  *		Augustin Cavalier <waddlesplash>
  */
 
+/*
+ * R5OS modifications in this file are MIT, like the original work. They are
+ * wrapped in SPDX-Snippet markers. The copyright and license notice above still
+ * cover the original work. Some modifications were ported from RenkuOS.
+ */
+
+
 #include <dirent.h>
 #include <unistd.h>
 #include <util/kernel_cpp.h>
@@ -339,6 +346,18 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 	struct stat statbuf;
 	if (ntfs_fuse_getstat(&volume->lowntfs, NULL, ni, &statbuf) != 0)
 		return errno;
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	// SPDX-License-Identifier: MIT
+	// Ported from RenkuOS bb3a957459.
+
+	if (parent == (ino_t)-1
+		&& (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) != 0) {
+		MFT_REF parentRef = ntfs_mft_get_parent_ref(ni);
+		if (parentRef != ERR_MREF(-1))
+			parent = MREF(parentRef);
+	}
+	// SPDX-SnippetEnd
 
 	node->inode = nid;
 	node->parent_inode = parent;
