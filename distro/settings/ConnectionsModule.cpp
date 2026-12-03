@@ -52,7 +52,11 @@
 
 #include <net/if.h>
 #include <net/if_media.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <vector>
 
@@ -201,10 +205,97 @@ read_address(const char* name, int family)
 }
 
 
+static bool
+valid_address_text(int family, const BString& text, BNetworkAddress* result)
+{
+	BNetworkAddress address;
+	if (text.IsEmpty() || address.SetTo(family, text, (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) != B_OK || address.IsEmpty())
+		return false;
+	if (result != NULL)
+		*result = address;
+	return true;
+}
+
+
+static bool
+valid_ipv4_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET)
+		return false;
+	const sockaddr_in& in = (const sockaddr_in&)mask.SockAddr();
+	uint32 bits = ntohl(in.sin_addr.s_addr);
+	uint32 inverse = ~bits;
+	return (inverse & (inverse + 1)) == 0;
+}
+
+
+static bool
+valid_ipv6_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET6)
+		return false;
+	const sockaddr_in6& in6 = (const sockaddr_in6&)mask.SockAddr();
+	bool zero = false;
+	for (int i = 0; i < 16; i++) {
+		uint8 byte = in6.sin6_addr.s6_addr[i];
+		for (int bit = 7; bit >= 0; bit--) {
+			bool one = (byte & (1 << bit)) != 0;
+			if (one && zero)
+				return false;
+			if (!one)
+				zero = true;
+		}
+	}
+	return true;
+}
+
+
+static status_t
+validate_address_setup(int family, const AddressSetup& setup)
+{
+	if (setup.mode != kModeManual)
+		return B_OK;
+
+	BNetworkAddress address;
+	BNetworkAddress mask;
+	if (!valid_address_text(family, setup.address, &address)
+		|| !valid_address_text(family, setup.mask, &mask))
+		return B_BAD_VALUE;
+
+	if (family == AF_INET && !valid_ipv4_netmask(mask))
+		return B_BAD_VALUE;
+	if (family == AF_INET6 && !valid_ipv6_netmask(mask))
+		return B_BAD_VALUE;
+
+	BNetworkAddress router;
+	if (!setup.router.IsEmpty()) {
+		if (!valid_address_text(family, setup.router, &router))
+			return B_BAD_VALUE;
+		if (family == AF_INET) {
+			const sockaddr_in& addressIn = (const sockaddr_in&)address.SockAddr();
+			const sockaddr_in& maskIn = (const sockaddr_in&)mask.SockAddr();
+			const sockaddr_in& routerIn = (const sockaddr_in&)router.SockAddr();
+			uint32 network = ntohl(addressIn.sin_addr.s_addr)
+				& ntohl(maskIn.sin_addr.s_addr);
+			uint32 routerNetwork = ntohl(routerIn.sin_addr.s_addr)
+				& ntohl(maskIn.sin_addr.s_addr);
+			if (network != routerNetwork)
+				return B_BAD_VALUE;
+		}
+	}
+	return B_OK;
+}
+
+
 // InterfaceAddressView::_UpdateSettings() of the Network program.
 static status_t
 apply_address(const char* name, int family, const AddressSetup& setup)
 {
+	status_t valid = validate_address_setup(family, setup);
+	if (valid != B_OK)
+		return valid;
+
 	BNetworkSettings settings;
 	BMessage message;
 	settings.GetInterface(name, message);
@@ -226,14 +317,15 @@ apply_address(const char* name, int family, const AddressSetup& setup)
 	address.Broadcast().Unset();
 	address.Gateway().Unset();
 	if (setup.mode == kModeManual) {
-		address.Address().SetTo(family, setup.address, (char*)NULL,
-			B_NO_ADDRESS_RESOLUTION);
-		address.Mask().SetTo(family, setup.mask, (char*)NULL,
-			B_NO_ADDRESS_RESOLUTION);
-		if (!setup.router.IsEmpty()) {
-			address.Gateway().SetTo(family, setup.router, (char*)NULL,
-				B_NO_ADDRESS_RESOLUTION);
-		}
+		if (address.Address().SetTo(family, setup.address, (char*)NULL,
+				B_NO_ADDRESS_RESOLUTION) != B_OK
+			|| address.Mask().SetTo(family, setup.mask, (char*)NULL,
+				B_NO_ADDRESS_RESOLUTION) != B_OK)
+			return B_BAD_VALUE;
+		if (!setup.router.IsEmpty()
+			&& address.Gateway().SetTo(family, setup.router, (char*)NULL,
+				B_NO_ADDRESS_RESOLUTION) != B_OK)
+			return B_BAD_VALUE;
 	}
 
 	if (index >= 0)
@@ -329,38 +421,131 @@ read_dns()
 
 // "# Static DNS Only" keeps net_server from changing the servers (Haiku's
 // convention). Without it, DHCP and router advertisements fill the file.
+static bool
+valid_dns_server(const BString& text)
+{
+	BString server = text;
+	server.Trim();
+	if (server.IsEmpty() || server.Length() > 255)
+		return false;
+
+	// inetntop accepts the numeric address, not a zone suffix. Validate the
+	// zone separately: the resolver needs it on a link-local server.
+	BString address = server;
+	int32 zone = address.FindFirst('%');
+	if (zone >= 0) {
+		if (zone == 0 || zone == address.Length() - 1)
+			return false;
+		address.Truncate(zone);
+	}
+
+	BNetworkAddress parsed;
+	return parsed.SetTo(AF_INET, address, (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) == B_OK
+		|| parsed.SetTo(AF_INET6, address, (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) == B_OK;
+}
+
+
+static bool
+valid_dns_domain(const BString& domain)
+{
+	if (domain.IsEmpty())
+		return true;
+	if (domain.Length() > 253)
+		return false;
+	for (int32 i = 0; i < domain.Length(); i++) {
+		unsigned char c = (unsigned char)domain[i];
+		if (c <= ' ' || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
+static status_t
+validate_dns(const DnsSetup& dns, BStringList* serverList)
+{
+	if (!valid_dns_domain(dns.domain))
+		return B_BAD_VALUE;
+
+	serverList->MakeEmpty();
+	if (!dns.manual)
+		return B_OK;
+
+	BStringList servers;
+	dns.servers.Split(",", true, servers);
+	for (int32 i = 0; i < servers.CountStrings(); i++) {
+		BString server = servers.StringAt(i);
+		server.Trim();
+		if (server.IsEmpty())
+			continue;
+		if (!valid_dns_server(server))
+			return B_BAD_VALUE;
+		bool duplicate = false;
+		for (int32 j = 0; j < serverList->CountStrings(); j++) {
+			if (server == serverList->StringAt(j))
+				duplicate = true;
+		}
+		if (!duplicate)
+			serverList->Add(server);
+		if (serverList->CountStrings() > 8)
+			return B_BAD_VALUE;
+	}
+	return B_OK;
+}
+
+
 static status_t
 apply_dns(const DnsSetup& dns)
 {
+	BStringList servers;
+	status_t status = validate_dns(dns, &servers);
+	if (status != B_OK)
+		return status;
+
 	BString content;
 	if (dns.manual) {
 		content << "# Static DNS Only\n";
-		BStringList servers;
-		dns.servers.Split(",", true, servers);
-		for (int32 i = 0; i < servers.CountStrings(); i++) {
-			BString server = servers.StringAt(i);
-			if (server.Trim().Length() > 0)
-				content << "nameserver\t" << server << "\n";
-		}
+		for (int32 i = 0; i < servers.CountStrings(); i++)
+			content << "nameserver\t" << servers.StringAt(i) << "\n";
 		if (dns.domain.Length() > 0)
 			content << "domain\t" << dns.domain << "\n";
 	} else
 		content << "# Dynamic DNS entries\n# may be altered by DHCP\n";
 
 	BPath path;
-	status_t status = resolv_path(path);
+	status = resolv_path(path);
 	if (status != B_OK)
 		return status;
-	BFile file(path.Path(), B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
+
+	BString temporary = path.Path();
+	temporary << ".tmp";
+	BFile file(temporary.String(), B_CREATE_FILE | B_ERASE_FILE
+		| B_WRITE_ONLY);
 	status = file.InitCheck();
 	if (status != B_OK)
 		return status;
 	ssize_t bytes = file.Write(content.String(), content.Length());
+	if (bytes >= 0)
+		status = file.Sync();
 	if (bytes < 0)
-		return bytes;
-	return bytes == content.Length() ? B_OK : B_ERROR;
+		status = bytes;
+	else if (bytes != content.Length())
+		status = B_ERROR;
+	if (status != B_OK) {
+		file.Unset();
+		unlink(temporary.String());
+		return status;
+	}
+	file.Unset();
+	if (rename(temporary.String(), path.Path()) != 0) {
+		status = errno;
+		unlink(temporary.String());
+		return status;
+	}
+	return B_OK;
 }
-
 
 static bool
 is_wireless(const char* name)
