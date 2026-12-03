@@ -9,6 +9,15 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-03 - FAT boot-sector and label hardening
+
+- **Problem:** a malformed FAT boot sector could underflow the data-area calculation, a failed root-directory allocation was not checked, and a volume-label update could use an offset outside the cached sector.
+- **What changed:**
+  - ported the RenkuOS FAT hardening: metadata-sector arithmetic uses checked 64-bit arithmetic and rejects impossible geometry, root-directory allocation failure returns B_NO_MEMORY, and volume-label writes use the byte offset within the selected sector. The change is applied to the active `distro/kernel` FAT overlay that R5 already uses.
+  - This is a source port of the corresponding RenkuOS fix, with R5 snippet licensing/provenance markers.
+- **Limits:** the RenkuOS change was runtime-tested there, but this R5 port has not had QEMU mount/corruption runtime testing yet; AMD64 compile coverage is limited to the kernel add-on.
+- **Tested:** AMD64 kernel add-on build with jam in a disposable configured tree; PR policy checks. No full image, boot, runtime filesystem, ARM64, or RISC-V test yet.
+
 ## 2026-12-03 - FAT volume labels keep their real name
 
 - **Problem:** the FAT driver turned a volume label into an 8.3 file name. Nine or more characters gained a dot after the eighth, and spaces were dropped. `RENKUDIAG` showed as `RENKUDIA.G`, and `mountvolume RENKUDIAG` then failed with "Volume not found".
