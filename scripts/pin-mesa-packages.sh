@@ -17,6 +17,23 @@ OUT="$DL/r5-haikuports.repo"
 # shellcheck source=/dev/null
 . "$ROOT/scripts/r5-packages.sh"
 mkdir -p "$DL"
+
+# HaikuPorts current supplies these newer security-update binaries before the
+# stable build-packages collection is regenerated. Fetch exact files by hash;
+# the solver still sees them as Haiku Project packages, not R5 packages.
+hpinned=()
+fetch_haikuports_pkg() {
+	local name="$1" sha="$2"
+	if ! echo "$sha  $DL/$name" | sha256sum -c --status 2>/dev/null; then
+		curl -fL --retry 3 -o "$DL/$name" \
+			"https://eu.hpkg.haiku-os.org/haikuports/master/x86_64/current/packages/$name"
+	fi
+	echo "$sha  $DL/$name" | sha256sum -c --status
+	hpinned+=("$name")
+}
+
+fetch_haikuports_pkg openssh-10.6p2-2-x86_64.hpkg c79b4ae84038e7ccdae811a5125a97c8c64602110fb9d539825fe6fa1e3e18a1
+
 mapfile -t needed < <(r5_pkg_list image)
 if [[ "${#needed[@]}" -eq 0 ]]; then
 	echo "ERROR: no image packages in $R5_PKG_LIST" >&2
@@ -233,6 +250,17 @@ path.write_text(text, encoding="utf-8")
 print("wpa_supplicant pin")
 PY
 
+python3 - "$PIN" <<'PY'
+import pathlib, re, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+text, count = re.subn(r"\topenssh-[^\n]+\n", "\topenssh-10.6p2-2\n", text, count=1)
+if count != 1:
+    sys.exit("openssh pin not found")
+path.write_text(text, encoding="utf-8")
+print("network security package pins")
+PY
+
 list="$(mktemp)"
 if [[ -f "$CACHE" ]]; then
 	"$REPO_TOOL" list -f "$CACHE" \
@@ -241,6 +269,7 @@ if [[ -f "$CACHE" ]]; then
 		| grep -v -E '^vulkan_loader-1\.4\.367-1-' \
 		| grep -v -E '^mesa_radv-25\.3\.6-4-' \
 		| grep -v -E '^(libsdl2|libsdl2_devel|libsdl3|libsdl3_devel)-' \
+		| grep -v -E '^(openssh)-' \
 		> "$list"
 	cat > "$DL/r5-haikuports.repo.info" <<'EOF'
 name HaikuPorts-BuildPackages
@@ -251,6 +280,9 @@ baseurl https://eu.hpkg.haiku-os.org/haikuports/master/build-packages
 identifier https://eu.hpkg.haiku-os.org/haikuports/master/build-packages/
 architecture x86_64
 EOF
+	for name in "${hpinned[@]}"; do
+		echo "$name" >> "$list"
+	done
 	"$REPO_TOOL" update -C "$DL" -q -t "$CACHE" "$OUT" "$list"
 else
 	echo "haikuports cache missing; leaving $OUT unchanged" >&2

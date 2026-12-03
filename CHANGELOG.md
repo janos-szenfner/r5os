@@ -9,6 +9,14 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-03 - OpenSSH 10.6p2 security update
+
+- **Problem:** the image pinned OpenSSH 10.4p1, missing security and robustness fixes in OpenSSH 10.5 and 10.6p2.
+- **What changed:**
+  - the AMD64 package pin now fetches the exact official HaikuPorts OpenSSH 10.6p2-2 package by sha256 and excludes older OpenSSH packages from the reconstructed build repository.
+- **Limits:** package selection and syntax were checked in the source tree, but no full image build, QEMU boot, SSH login, or live TLS negotiation test has been run yet.
+- **Tested:** bash syntax check and PR policy checks. Runtime validation remains required.
+
 ## 2026-12-03 - FAT volume labels keep their real name
 
 - **Problem:** the FAT driver turned a volume label into an 8.3 file name. Nine or more characters gained a dot after the eighth, and spaces were dropped. `RENKUDIAG` showed as `RENKUDIA.G`, and `mountvolume RENKUDIAG` then failed with "Volume not found".
