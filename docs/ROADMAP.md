@@ -87,7 +87,7 @@ The order is impact, not ticket number. `[x]` is done and tested where it is mea
    - [ ] Step 4: the icon (G2) as HVIF.
    - [ ] Step 5: HaikuDepot removed from the image; the Welcome page and links updated.
 
-Zeroconf, AirPrint, AirPlay 1 and the network tray exist. They are not "done" until LAN tests exist.
+Zeroconf, AirPrint, AirPlay 1 and the network tray exist. They are not "done" until LAN tests exist. Wired-networking validation and the hardware audit are in `docs/WIRED-NETWORKING.md`.
 
 ## Before the first public release
 
