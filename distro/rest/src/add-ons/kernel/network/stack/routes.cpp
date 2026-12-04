@@ -160,6 +160,36 @@ find_route(struct net_domain* _domain, const net_route* description)
 }
 
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+static bool
+route_has_link(const net_route_private* route)
+{
+	return (route->interface_address->interface->device->flags & IFF_LINK) != 0;
+}
+
+
+static bool
+better_default_route(const net_route_private* route,
+	const net_route_private* current)
+{
+	bool haveLink = route_has_link(route);
+	bool currentHasLink = route_has_link(current);
+	if (haveLink != currentHasLink)
+		return haveLink;
+
+	uint32 metric = route->interface_address->interface->metric;
+	uint32 currentMetric = current->interface_address->interface->metric;
+	if (metric != currentMetric)
+		return metric < currentMetric;
+
+	return route->interface_address->interface->device->link_speed
+		> current->interface_address->interface->device->link_speed;
+}
+// SPDX-SnippetEnd
+
+
 static net_route_private*
 find_route(net_domain* _domain, const sockaddr* address)
 {
@@ -217,7 +247,8 @@ find_route(net_domain* _domain, const sockaddr* address)
 // SPDX-License-Identifier: MIT
 
 		if ((route->flags & RTF_DEFAULT) != 0) {
-			if (defaultRoute == NULL)
+			if (defaultRoute == NULL
+				|| better_default_route(route, defaultRoute))
 				defaultRoute = route;
 			continue;
 		}
@@ -245,15 +276,10 @@ find_route(net_domain* _domain, const sockaddr* address)
 // SPDX-License-Identifier: MIT
 	if (candidate != NULL)
 		return candidate;
-	if (defaultRoute != NULL
-		&& (defaultRoute->interface_address->interface->device->flags
-			& IFF_LINK) == 0) {
-		if (candidate == NULL)
-			return defaultRoute;
-	} else if (defaultRoute != NULL)
+	if (defaultRoute != NULL)
 		return defaultRoute;
+	return NULL;
 // SPDX-SnippetEnd
-	return candidate;
 }
 
 
@@ -864,6 +890,19 @@ put_route(struct net_domain* _domain, net_route* route)
 
 	put_route_internal(domain, (net_route*)route);
 }
+
+
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+void
+refresh_route_infos(net_domain* _domain)
+{
+	net_domain_private* domain = (net_domain_private*)_domain;
+	RecursiveLocker locker(domain->lock);
+	update_route_infos(domain);
+}
+// SPDX-SnippetEnd
 
 
 status_t

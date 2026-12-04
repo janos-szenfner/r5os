@@ -1014,6 +1014,11 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 				return B_BAD_ADDRESS;
 
 			interface->metric = request.ifr_metric;
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-License-Identifier: MIT
+			refresh_route_infos(protocol->domain);
+// SPDX-SnippetEnd
 			notify_interface_changed(interface);
 			return B_OK;
 		}

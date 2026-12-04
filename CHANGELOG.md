@@ -9,6 +9,19 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-04 - Network: interface metrics choose the default route
+
+- Problem: `ifconfig metric` and the saved interface metric were stored, but the
+  kernel ignored them when two interfaces had default routes. Only the order in
+  the route table and the link speed decided which network carried traffic.
+- Change: when several default routes match, the kernel prefers a route whose
+  interface has link, then the lower interface metric, then the faster link.
+  Changing the metric refreshes cached route lookups. A lower metric is the
+  preferred path; interfaces still default to metric 0.
+- Tested: `routes.cpp` and `datalink.cpp` cross-compiled for x86_64 with the
+  generated-tree kernel flags. Not booted; no multihomed QEMU or hardware test
+  yet.
+
 ## 2026-12-04 - app_server: a very wide bitmap no longer writes past its buffer
 
 - Problem: after the RenkuOS import (#4862), `BitmapManager::CreateBitmap()` still
