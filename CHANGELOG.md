@@ -9,6 +9,18 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-04 - Network: IPv6 tracks multiple routers
+
+- Problem: net_server remembered only the router that owned the default route.
+  A second router could not take over when the first one expired, and routers
+  with the same preference could replace each other unnecessarily.
+- Change: SLAAC now keeps a small router table with lifetimes and RFC 4191
+  route preferences. A strictly higher-preference router can replace the
+  current one, equal-preference routers do not flap, and withdrawal or lifetime
+  expiry selects another advertised router when one exists.
+- Tested: `SLAACClient.cpp` cross-compiled for x86_64. Not booted; multi-router
+  and router-expiry behavior are not runtime-tested yet.
+
 ## 2026-12-04 - app_server: a very wide bitmap no longer writes past its buffer
 
 - Problem: after the RenkuOS import (#4862), `BitmapManager::CreateBitmap()` still
