@@ -721,6 +721,18 @@ DHCPClient::~DHCPClient()
 
 	delete fRunner;
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+	// DHCPv4 resolver state is explicitly owned by this source. Withdraw it
+	// whenever the client goes away, even if no lease was ever installed.
+	BMessage withdrawal(kMsgConfigureResolver);
+	withdrawal.AddString("device", Device());
+	withdrawal.AddString(kResolverFieldSource, kResolverSourceDHCPv4);
+	withdrawal.AddBool(kResolverFieldActive, false);
+	Target().SendMessage(&withdrawal);
+// SPDX-SnippetEnd
+
 	if (fStatus != B_OK)
 		return;
 
@@ -851,6 +863,13 @@ DHCPClient::_Negotiate()
 
 	// configure resolver
 	reply.MakeEmpty();
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+	fResolverConfiguration.AddString(kResolverFieldSource,
+		kResolverSourceDHCPv4);
+	fResolverConfiguration.AddBool(kResolverFieldActive, true);
+// SPDX-SnippetEnd
 	fResolverConfiguration.AddString("device", Device());
 	status = Target().SendMessage(&fResolverConfiguration, &reply);
 	if (status == B_OK)

@@ -28,6 +28,13 @@
 #include "IPv6Dad.h"
 // SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <set>
+#include <vector>
+// SPDX-SnippetEnd
 #include <errno.h>
 #include <map>
 // SPDX-SnippetBegin
@@ -90,6 +97,31 @@ using namespace BNetworkKit;
 typedef std::map<std::string, AutoconfigLooper*> LooperMap;
 
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+struct ResolverSourceState {
+	std::vector<std::string> servers;
+	std::string domain;
+};
+
+
+struct InterfaceResolverState {
+	InterfaceResolverState()
+		:
+		order(0)
+	{
+	}
+
+	std::map<std::string, ResolverSourceState> sources;
+	uint32 order;
+};
+
+
+typedef std::map<std::string, InterfaceResolverState> ResolverStateMap;
+// SPDX-SnippetEnd
+
+
 class NetServer : public BServer {
 public:
 								NetServer(status_t& status);
@@ -108,6 +140,13 @@ private:
 			status_t			_ConfigureInterface(BMessage& interface);
 			status_t			_ConfigureResolver(
 									BMessage& resolverConfiguration);
+			// SPDX-SnippetBegin
+			// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+			// SPDX-License-Identifier: MIT
+			status_t			_WriteResolverConfiguration();
+			void				_RememberResolverInterface(const char* device);
+			void				_ClearResolverInterface(const char* device);
+			// SPDX-SnippetEnd
 			bool				_QuitLooperForDevice(const char* device);
 			AutoconfigLooper*	_LooperForDevice(const char* device);
 			status_t			_ConfigureDevice(const char* path);
@@ -136,6 +175,12 @@ private:
 			BNetworkSettings	fSettings;
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
+			// SPDX-SnippetBegin
+			// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+			// SPDX-License-Identifier: MIT
+			ResolverStateMap	fResolverState;
+			uint32				fNextResolverOrder;
+			// SPDX-SnippetEnd
 			// SPDX-SnippetBegin
 			// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
 			// SPDX-License-Identifier: MIT
@@ -188,6 +233,7 @@ NetServer::NetServer(status_t& error)
 	fUserJoinDevice[0] = '\0';
 	fUserJoinName[0] = '\0';
 	fUserJoinTime = 0;
+	fNextResolverOrder = 1;
 
 // SPDX-SnippetEnd
 }
@@ -461,6 +507,12 @@ NetServer::_RemoveInterface(const char* name)
 		return status;
 	}
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+	_QuitLooperForDevice(name);
+	_ClearResolverInterface(name);
+// SPDX-SnippetEnd
 	return B_OK;
 }
 
@@ -482,6 +534,12 @@ NetServer::_DisableInterface(const char* name)
 	}
 
 	fprintf(stderr, "%s: set %s interface down...\n", Name(), name);
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+	_QuitLooperForDevice(name);
+	_ClearResolverInterface(name);
+// SPDX-SnippetEnd
 	return B_OK;
 }
 
@@ -492,6 +550,12 @@ NetServer::_ConfigureInterface(BMessage& message)
 	const char* name;
 	if (message.FindString("device", &name) != B_OK)
 		return B_BAD_VALUE;
+
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+	_RememberResolverInterface(name);
+// SPDX-SnippetEnd
 
 	bool startAutoConfig = false;
 // SPDX-SnippetBegin
@@ -698,236 +762,324 @@ r5_copy_nameserver(const char* nameserver, const char* device, char* out,
 		&& strchr(nameserver, '%') == NULL) {
 		if (device == NULL || device[0] == '\0')
 			return false;
-		snprintf(out, outSize, "%s%%%s", nameserver, device);
-		return out[0] != '\0';
+		int length = snprintf(out, outSize, "%s%%%s", nameserver, device);
+		return length >= 0 && (size_t)length < outSize;
 	}
 
-	strlcpy(out, nameserver, outSize);
-	return true;
+	return strlcpy(out, nameserver, outSize) < outSize;
 }
 // SPDX-SnippetEnd
 
 
-status_t
-NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
-{
 // SPDX-SnippetBegin
-// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
 // SPDX-License-Identifier: MIT
-	// Union IPv4 DHCP and IPv6 RDNSS nameservers. A rewrite that only
-	// listed RDNSS wiped the IPv4 servers and broke dual-stack DNS.
-// SPDX-SnippetEnd
+static bool
+valid_resolver_source(const char* source)
+{
+	return source != NULL
+		&& (strcmp(source, kResolverSourceDHCPv4) == 0
+			|| strcmp(source, kResolverSourceSLAAC) == 0
+			|| strcmp(source, kResolverSourceDHCPv6) == 0);
+}
 
+
+static bool
+valid_resolver_domain(const char* domain)
+{
+	if (domain == NULL)
+		return false;
+	size_t length = strlen(domain);
+	if (length == 0 || length > 253)
+		return false;
+	for (size_t i = 0; i < length; i++) {
+		unsigned char c = (unsigned char)domain[i];
+		if (c <= ' ' || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
+static bool
+valid_nameserver_text(const char* server)
+{
+	if (server == NULL)
+		return false;
+	size_t length = strlen(server);
+	if (length == 0 || length > 127)
+		return false;
+
+	std::string address(server);
+	size_t zone = address.find('%');
+	if (zone != std::string::npos) {
+		std::string zoneName = address.substr(zone + 1);
+		address.resize(zone);
+		if (zoneName.empty() || zoneName.length() > 63
+			|| zoneName.find('%') != std::string::npos)
+			return false;
+		for (size_t i = 0; i < zoneName.length(); i++) {
+			unsigned char c = (unsigned char)zoneName[i];
+			if (c <= ' ' || c == 0x7f)
+				return false;
+		}
+	}
+	if (address.empty() || address.length() >= INET6_ADDRSTRLEN)
+		return false;
+
+	char text[INET6_ADDRSTRLEN];
+	strlcpy(text, address.c_str(), sizeof(text));
+	in_addr ipv4;
+	in6_addr ipv6;
+	return inet_pton(AF_INET, text, &ipv4) == 1
+		|| inet_pton(AF_INET6, text, &ipv6) == 1;
+}
+
+
+static bool
+resolver_file_manually_owned(const char* path)
+{
+	FILE* file = fopen(path, "r");
+	if (file == NULL)
+		return false;
+	bool staticOnly = false;
+	bool generated = false;
+	bool records = false;
+	char line[192];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		char* text = line;
+		while (*text == ' ' || *text == '\t')
+			text++;
+		if (strncmp(text, "# Static DNS Only", 17) == 0)
+			staticOnly = true;
+		else if (strncmp(text, "# Added automatically", 21) == 0
+			|| strncmp(text, "# Dynamic DNS entries", 21) == 0
+			|| strncmp(text, "# interface", 11) == 0
+			|| strncmp(text, "# End of automatic", 18) == 0)
+			generated = true;
+		else if (strncmp(text, "nameserver", 10) == 0
+			|| strncmp(text, "domain", 6) == 0)
+			records = true;
+	}
+	fclose(file);
+
+	// "# Static DNS Only" is the explicit manual mode. Before that convention
+	// existed, a hand-written resolver file did not necessarily have a marker;
+	// do not silently take ownership of such a file. Files written by the old
+	// block merger or by the Settings dynamic placeholder are generated files
+	// and may be replaced.
+	return staticOnly || (records && !generated);
+}
+
+
+typedef std::pair<std::string, const InterfaceResolverState*>
+	ResolverWriteEntry;
+
+
+static bool
+resolver_write_entry_less(const ResolverWriteEntry& left,
+	const ResolverWriteEntry& right)
+{
+	if (left.second->order != right.second->order)
+		return left.second->order < right.second->order;
+	return left.first < right.first;
+}
+
+
+status_t
+NetServer::_WriteResolverConfiguration()
+{
 	BPath path;
 	if (find_directory(B_SYSTEM_SETTINGS_DIRECTORY, &path) != B_OK
 		|| path.Append("network/resolv.conf") != B_OK)
 		return B_ERROR;
 
-// SPDX-SnippetBegin
-// SPDX-SnippetCopyrightText: 2026 R5OS Contributors
-// SPDX-License-Identifier: MIT
-	// Every source owns one block, opened by "# interface <tag>": IPv4 DHCP
-	// is the tag "ipv4:<device>" ("ipv4" when it names no device), SLAAC and
-	// DHCPv6 use their device. An update replaces only its own block,
-	// servers and domain, and keeps every other block as it was. Untagged
-	// lines from an older file belong to "ipv4".
-	static const char* kIPv4Tag = "ipv4";
-	struct ServerEntry {
-		char server[96];
-		char tag[64];
-	};
-	struct DomainEntry {
-		char domain[128];
-		char tag[64];
-	};
-	ServerEntry kept[8];
-	ServerEntry fresh[8];
-	DomainEntry keptDomains[4];
-	int32 nKept = 0;
-	int32 nFresh = 0;
-	int32 nKeptDomains = 0;
-	bool staticOnly = false;
-	char deviceName[64];
-	strlcpy(deviceName, kIPv4Tag, sizeof(deviceName));
-	const char* device = NULL;
-	if (resolverConfiguration.FindString("device", &device) == B_OK
-		&& device != NULL && device[0] != '\0')
-		strlcpy(deviceName, device, sizeof(deviceName));
-	// Haiku's IPv4 DHCP client names its device too (DHCPClient.cpp, "device"
-	// in the resolver message), so the device does not tell the sources
-	// apart: SLAAC or DHCPv6 on the same interface then replaced the IPv4
-	// block, and resolv.conf kept only an IPv6 server (QEMU, 27 Nov 2026:
-	// "nameserver fec0::3" alone, no page loaded). An update without an IPv6
-	// server is the IPv4 block.
-	bool anyIPv6 = false;
-	const char* server = NULL;
-	for (int32 i = 0; resolverConfiguration.FindString("nameserver", i,
-			&server) == B_OK; i++) {
-		if (server != NULL && strchr(server, ':') != NULL)
-			anyIPv6 = true;
-	}
-	// Each IPv4 network keeps its own block: with one tag for all of them,
-	// two networks (cable and Wi-Fi) replaced each other's servers.
-	bool ipv4Update = !anyIPv6;
-	char ipv4Device[64];
-	ipv4Device[0] = '\0';
-	if (ipv4Update) {
-		if (strcmp(deviceName, kIPv4Tag) != 0)
-			strlcpy(ipv4Device, deviceName, sizeof(ipv4Device));
-		if (ipv4Device[0] != '\0') {
-			snprintf(deviceName, sizeof(deviceName), "%s:%s", kIPv4Tag,
-				ipv4Device);
-		} else
-			strlcpy(deviceName, kIPv4Tag, sizeof(deviceName));
-	}
-
-	FILE* existing = fopen(path.Path(), "r");
-	if (existing != NULL) {
-		char line[192];
-		char currentTag[64];
-		strlcpy(currentTag, kIPv4Tag, sizeof(currentTag));
-		while (fgets(line, sizeof(line), existing) != NULL) {
-			if (strncmp(line, "# Static DNS Only", 17) == 0) {
-				staticOnly = true;
-				break;
-			}
-			size_t lineLength = strlen(line);
-			while (lineLength > 0 && (line[lineLength - 1] == '\n'
-					|| line[lineLength - 1] == '\r'
-					|| line[lineLength - 1] == ' '))
-				line[--lineLength] = '\0';
-			if (strncmp(line, "# interface ", 12) == 0) {
-				strlcpy(currentTag, line + 12, sizeof(currentTag));
-				if (currentTag[0] == '\0')
-					strlcpy(currentTag, kIPv4Tag, sizeof(currentTag));
-				continue;
-			}
-			bool ours = strcmp(currentTag, deviceName) == 0;
-			// Blocks an older NetServer wrote for this IPv4 update: the
-			// shared "ipv4" block, and IPv4 servers under the bare device.
-			if (!ours && ipv4Update) {
-				ours = strcmp(currentTag, kIPv4Tag) == 0
-					|| (ipv4Device[0] != '\0'
-						&& strcmp(currentTag, ipv4Device) == 0
-						&& strncmp(line, "nameserver ", 11) == 0
-						&& strchr(line + 11, ':') == NULL);
-			}
-			if (strncmp(line, "domain ", 7) == 0) {
-				if (!ours && line[7] != '\0' && nKeptDomains < 4) {
-					strlcpy(keptDomains[nKeptDomains].domain, line + 7,
-						sizeof(keptDomains[nKeptDomains].domain));
-					strlcpy(keptDomains[nKeptDomains].tag, currentTag,
-						sizeof(keptDomains[nKeptDomains].tag));
-					nKeptDomains++;
-				}
-				continue;
-			}
-			if (strncmp(line, "nameserver ", 11) != 0)
-				continue;
-			const char* start = line + 11;
-			if (start[0] == '\0' || ours || nKept >= 8)
-				continue;
-			strlcpy(kept[nKept].server, start, sizeof(kept[nKept].server));
-			strlcpy(kept[nKept].tag, currentTag, sizeof(kept[nKept].tag));
-			nKept++;
-		}
-		fclose(existing);
-	}
-	if (staticOnly)
+	// Automatic state never replaces a manually owned resolver file.
+	if (resolver_file_manually_owned(path.Path()))
 		return B_OK;
 
-	const char* nameserver;
-	for (int32 i = 0; resolverConfiguration.FindString("nameserver", i,
-			&nameserver) == B_OK; i++) {
-		if (nFresh >= 8)
-			break;
-		if (!r5_copy_nameserver(nameserver, ipv4Update ? NULL : deviceName,
-				fresh[nFresh].server, sizeof(fresh[nFresh].server)))
-			continue;
-		bool have = false;
-		for (int32 j = 0; j < nFresh; j++) {
-			if (strcmp(fresh[j].server, fresh[nFresh].server) == 0)
-				have = true;
-		}
-		if (have)
-			continue;
-		strlcpy(fresh[nFresh].tag, deviceName, sizeof(fresh[nFresh].tag));
-		nFresh++;
-	}
-
-	// Written to a temporary file and renamed, so a reader never sees half
-	// a resolv.conf.
 	char temporary[B_PATH_NAME_LENGTH + 8];
 	snprintf(temporary, sizeof(temporary), "%s.new", path.Path());
 	FILE* file = fopen(temporary, "w");
-	if (file == NULL) {
-		fprintf(stderr, "Could not open resolv.conf: %s\n", strerror(errno));
+	if (file == NULL)
 		return errno;
-	}
 
-	// The new servers first, then the kept blocks in file order. Every block
-	// starts with its tag line, so the next parse puts each line back in
-	// its own block.
-	fprintf(file, "# Added automatically by DHCP\n");
+	fprintf(file, "# Added automatically by net_server\n");
+	fprintf(file, "# Per-interface resolver state; do not edit while dynamic\n");
+
+	std::vector<ResolverWriteEntry> entries;
+	for (ResolverStateMap::const_iterator it = fResolverState.begin();
+			it != fResolverState.end(); ++it) {
+		if (!it->second.sources.empty())
+			entries.push_back(ResolverWriteEntry(it->first, &it->second));
+	}
+	std::sort(entries.begin(), entries.end(), resolver_write_entry_less);
+
+	// The ordering policy is deliberately in one place. Interface activation
+	// order is the compatibility policy for now; explicit metrics can replace
+	// this comparator later without changing the per-interface state model.
+	static const char* const sourceOrder[] = {
+		kResolverSourceDHCPv4,
+		kResolverSourceDHCPv6,
+		kResolverSourceSLAAC
+	};
+	std::set<std::string> writtenServers;
+	std::string domain;
 	int32 written = 0;
-	const char* openTag = NULL;
-	for (int32 i = 0; i < nFresh && written < 8; i++) {
-		if (openTag == NULL || strcmp(openTag, fresh[i].tag) != 0) {
-			fprintf(file, "# interface %s\n", fresh[i].tag);
-			openTag = fresh[i].tag;
-		}
-		fprintf(file, "nameserver %s\n", fresh[i].server);
-		written++;
-	}
-	for (int32 i = 0; i < nKept && written < 8; i++) {
-		bool have = false;
-		for (int32 j = 0; j < nFresh; j++) {
-			if (strcmp(fresh[j].server, kept[i].server) == 0)
-				have = true;
-		}
-		if (have)
-			continue;
-		if (openTag == NULL || strcmp(openTag, kept[i].tag) != 0) {
-			fprintf(file, "# interface %s\n", kept[i].tag);
-			openTag = kept[i].tag;
-		}
-		fprintf(file, "nameserver %s\n", kept[i].server);
-		written++;
-	}
-
-	// One domain line: this update's own, otherwise a kept one, the IPv4
-	// block's first. The domain is written under its own tag so the next
-	// update keeps it with its block.
-	const char* domain = NULL;
-	if (resolverConfiguration.FindString("domain", &domain) == B_OK
-		&& domain != NULL && domain[0] != '\0') {
-		fprintf(file, "# interface %s\n", deviceName);
-		fprintf(file, "domain %s\n", domain);
-	} else {
-		int32 pick = -1;
-		for (int32 i = 0; i < nKeptDomains; i++) {
-			if (pick < 0 || strncmp(keptDomains[i].tag, kIPv4Tag, 4) == 0)
-				pick = i;
-		}
-		if (pick >= 0) {
-			fprintf(file, "# interface %s\n", keptDomains[pick].tag);
-			fprintf(file, "domain %s\n", keptDomains[pick].domain);
+	for (size_t i = 0; i < entries.size(); i++) {
+		const InterfaceResolverState& interfaceState = *entries[i].second;
+		for (size_t sourceIndex = 0;
+				sourceIndex < sizeof(sourceOrder) / sizeof(sourceOrder[0]);
+				sourceIndex++) {
+			std::map<std::string, ResolverSourceState>::const_iterator found
+				= interfaceState.sources.find(sourceOrder[sourceIndex]);
+			if (found == interfaceState.sources.end())
+				continue;
+			const ResolverSourceState& state = found->second;
+			bool opened = false;
+			for (size_t serverIndex = 0; serverIndex < state.servers.size()
+					&& written < 8; serverIndex++) {
+				const std::string& server = state.servers[serverIndex];
+				if (!writtenServers.insert(server).second)
+					continue;
+				if (!opened) {
+					fprintf(file, "# interface %s source %s\n",
+						entries[i].first.c_str(), found->first.c_str());
+					opened = true;
+				}
+				fprintf(file, "nameserver %s\n", server.c_str());
+				written++;
+			}
+			if (domain.empty() && !state.domain.empty())
+				domain = state.domain;
 		}
 	}
 
-	fprintf(file, "# End of automatic DHCP additions\n");
+	if (!domain.empty())
+		fprintf(file, "domain %s\n", domain.c_str());
+	fprintf(file, "# End of automatic resolver configuration\n");
 
-	if (fclose(file) != 0 || rename(temporary, path.Path()) != 0) {
-		status_t error = errno;
+	status_t writeError = B_OK;
+	if (fflush(file) != 0)
+		writeError = errno;
+	if (writeError == B_OK && fsync(fileno(file)) != 0)
+		writeError = errno;
+	if (fclose(file) != 0 && writeError == B_OK)
+		writeError = errno;
+	if (writeError == B_OK && rename(temporary, path.Path()) != 0)
+		writeError = errno;
+	if (writeError != B_OK) {
 		unlink(temporary);
-		fprintf(stderr, "Could not write resolv.conf: %s\n", strerror(error));
-		return error;
+		fprintf(stderr, "Could not write resolv.conf: %s\n",
+			strerror(writeError));
+		return writeError;
 	}
-// SPDX-SnippetEnd
-
 	return B_OK;
 }
 
+
+void
+NetServer::_RememberResolverInterface(const char* device)
+{
+	if (device == NULL || device[0] == '\0')
+		return;
+	if (fResolverState.find(device) != fResolverState.end())
+		return;
+	InterfaceResolverState state;
+	state.order = fNextResolverOrder++;
+	fResolverState.insert(std::make_pair(device, state));
+}
+
+
+void
+NetServer::_ClearResolverInterface(const char* device)
+{
+	if (device == NULL)
+		return;
+	ResolverStateMap::iterator found = fResolverState.find(device);
+	if (found == fResolverState.end())
+		return;
+	fResolverState.erase(found);
+	status_t status = _WriteResolverConfiguration();
+	if (status != B_OK) {
+		syslog(LOG_ERR, "net_server: resolver cleanup for %s failed: %s\n",
+			device, strerror(status));
+	}
+}
+
+
+status_t
+NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
+{
+	const char* device = NULL;
+	const char* source = NULL;
+	if (resolverConfiguration.FindString("device", &device) != B_OK
+		|| device == NULL || device[0] == '\0'
+		|| resolverConfiguration.FindString(kResolverFieldSource, &source) != B_OK
+		|| !valid_resolver_source(source))
+		return B_BAD_VALUE;
+
+	bool active = true;
+	resolverConfiguration.FindBool(kResolverFieldActive, &active);
+
+	std::vector<std::string> servers;
+	std::set<std::string> seenServers;
+	if (active) {
+		const char* nameserver = NULL;
+		for (int32 i = 0; resolverConfiguration.FindString("nameserver", i,
+				&nameserver) == B_OK; i++) {
+			char copied[160];
+			if (!r5_copy_nameserver(nameserver, device, copied, sizeof(copied))
+				|| !valid_nameserver_text(copied))
+				continue;
+			if (seenServers.insert(copied).second
+				&& servers.size() < 8)
+				servers.push_back(copied);
+		}
+	}
+
+	std::string domain;
+	const char* domainText = NULL;
+	if (active && resolverConfiguration.FindString("domain", &domainText) == B_OK
+		&& valid_resolver_domain(domainText))
+		domain = domainText;
+
+	ResolverStateMap::iterator interfaceIt = fResolverState.find(device);
+	if (active && (!servers.empty() || !domain.empty())) {
+		if (interfaceIt == fResolverState.end()) {
+			_RememberResolverInterface(device);
+			interfaceIt = fResolverState.find(device);
+		}
+
+		ResolverSourceState next;
+		next.servers = servers;
+		next.domain = domain;
+		std::map<std::string, ResolverSourceState>::iterator sourceIt
+			= interfaceIt->second.sources.find(source);
+		if (sourceIt != interfaceIt->second.sources.end()
+			&& sourceIt->second.servers == next.servers
+			&& sourceIt->second.domain == next.domain) {
+			// Router advertisements repeat often. Identical state must not
+			// rewrite resolv.conf every time.
+			return B_OK;
+		}
+		interfaceIt->second.sources[source] = next;
+	} else {
+		if (interfaceIt == fResolverState.end())
+			return B_OK;
+		std::map<std::string, ResolverSourceState>::iterator sourceIt
+			= interfaceIt->second.sources.find(source);
+		if (sourceIt == interfaceIt->second.sources.end())
+			return B_OK;
+		interfaceIt->second.sources.erase(sourceIt);
+		// Keep the interface entry itself until the interface is disabled or
+		// removed. Its activation order remains stable across DHCP renewal or
+		// short DNS outages instead of depending on packet arrival order.
+	}
+
+	return _WriteResolverConfiguration();
+}
+// SPDX-SnippetEnd
 
 bool
 NetServer::_QuitLooperForDevice(const char* device)

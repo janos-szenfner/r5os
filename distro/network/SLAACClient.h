@@ -34,6 +34,12 @@ private:
 				bool			inUse;
 			};
 
+			struct DnsRecord {
+				in6_addr		address;
+				bigtime_t		validUntil;
+				bool			inUse;
+			};
+
 	static	status_t			_Thread(void* data);
 			status_t			_Run();
 			status_t			_EnsureLinkLocal(BNetworkInterface& interface);
@@ -44,8 +50,9 @@ private:
 									int hopLimit);
 			status_t			_ApplyDefaultRoute(const sockaddr_in6& from,
 									uint32 ifIndex);
-			void				_ApplyResolver(BMessage& resolver,
-									int32 nameservers);
+			void				_ApplyResolver();
+			void				_UpdateDnsServer(const in6_addr& address,
+									uint32 lifetime, bigtime_t now);
 			void				_BuildSlaacAddress(const in6_addr& prefix,
 									in6_addr& out) const;
 			BString				_ToString(const in6_addr& address) const;
@@ -70,6 +77,7 @@ private:
 			bigtime_t			fRouterUntil;
 				// when the router lifetime of fDefaultGateway ends
 			PrefixRecord		fPrefixes[8];
+			DnsRecord			fDnsServers[8];
 };
 
 

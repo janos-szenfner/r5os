@@ -9,6 +9,13 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-04 - DNS: resolver state is per interface and per source
+
+- Problem: `resolv.conf` was still a global text file merged from comment-tagged blocks. net_server inferred the owner of an update from the shape of the packet data, repeated router advertisements could rewrite the file, and a source had no explicit way to withdraw only the DNS state it owned when a lease, link, or interface went away.
+- Change: DHCPv4, SLAAC, and DHCPv6 updates now carry an explicit source identity. net_server keeps resolver state per interface and source, validates and deduplicates servers, writes at most eight servers in deterministic interface-activation order (DHCPv4, DHCPv6, then SLAAC inside an interface), and replaces `resolv.conf` through a temporary file, flush, sync, and rename. Client teardown and interface removal or disable withdraw the owned state. `# Static DNS Only` is still honored, and an unmarked hand-written resolver file is not silently taken over; files written by the old dynamic merger remain replaceable. SLAAC now also keeps the lifetime of each RFC 8106 RDNSS server, refreshes it from router advertisements, removes lifetime-zero entries, and expires it instead of treating the latest advertisement as the whole DNS state.
+- Limits: this is the state foundation, not per-interface resolver routing: libc still reads one global `resolv.conf`, one domain line is written, and interface metrics are not part of the ordering yet. Manual `# Static DNS Only` mode can still hide automatic state until the file is made dynamic and a source updates again.
+- Tested: AMD64 `jam -q -j4 net_server` links `net_server` successfully with `NetServer.cpp`, `DHCPClient.cpp`, `SLAACClient.cpp`, and `DHCPv6Client.cpp` rebuilt. Not booted; QEMU, a bridged LAN, renewal, link-flap, RDNSS expiry, and multi-interface DNS ordering were not run.
+
 ## 2026-12-04 - IPv6: router advertisements must have hop limit 255 (#4870, Janos Szenfner)
 
 - Problem: `SLAACClient` took a router advertisement whatever its hop limit when the raw socket did not hand over the IPv6 header, so an advertisement routed from off the link was not refused (RFC 4861 section 6.1.2).
