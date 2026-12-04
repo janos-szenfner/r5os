@@ -8,6 +8,7 @@
 
 #include "AutoconfigClient.h"
 
+#include <atomic>
 #include <netinet/in.h>
 
 
@@ -18,6 +19,9 @@ public:
 	virtual						~DHCPv6Client();
 
 	virtual	status_t			Start();
+
+			void				SetRouterAdvertisementFlags(bool seen,
+									bool managed, bool other);
 
 private:
 	static	status_t			_Thread(void* data);
@@ -39,6 +43,7 @@ private:
 			int					fWakeRead;
 			int					fWakeWrite;
 			volatile int32		fStop;
+			std::atomic<int32>	fRaFlags;
 			uint8				fMAC[6];
 			uint32				fTransaction;
 			uint8				fExchange;

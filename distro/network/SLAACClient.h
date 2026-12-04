@@ -8,9 +8,13 @@
 
 #include "AutoconfigClient.h"
 
+#include <Locker.h>
 #include <NetworkInterface.h>
 #include <OS.h>
 #include <netinet/in.h>
+
+
+class DHCPv6Client;
 
 
 class SLAACClient : public AutoconfigClient {
@@ -21,6 +25,8 @@ public:
 
 	virtual	status_t			Start();
 
+			void				SetDHCPv6Client(DHCPv6Client* client);
+
 private:
 			struct PrefixRecord {
 				in6_addr		prefix;
@@ -29,6 +35,15 @@ private:
 				uint8			length;
 				bool			haveAddress;
 				bool			onLink;
+				bool			inUse;
+			};
+
+			struct RouterFlagsRecord {
+				in6_addr		address;
+				bigtime_t		validUntil;
+				uint32			scope;
+				bool			managed;
+				bool			other;
 				bool			inUse;
 			};
 
@@ -49,6 +64,11 @@ private:
 			bool				_Stopped() const;
 			void				_Wake();
 			void				_ExpirePrefixes();
+			void				_ExpireRouterFlags();
+			void				_UpdateRouterFlags(const sockaddr_in6& from,
+									uint32 ifIndex, uint16 lifetime, bool managed,
+									bool other);
+			void				_PublishRouterFlags();
 			void				_WithdrawPrefix(PrefixRecord& record);
 			status_t			_ApplyPrefix(const in6_addr& prefix,
 									uint8 length, uint8 flags, uint32 valid,
@@ -60,6 +80,8 @@ private:
 			int					fWakeRead;
 			int					fWakeWrite;
 			volatile int32		fStop;
+			BLocker				fDHCPv6Lock;
+			DHCPv6Client*		fDHCPv6Client;
 			uint8				fMAC[6];
 			bool				fHaveMAC;
 			bool				fHaveDefaultRoute;
@@ -67,6 +89,8 @@ private:
 			bigtime_t			fRouterUntil;
 				// when the router lifetime of fDefaultGateway ends
 			PrefixRecord		fPrefixes[8];
+			RouterFlagsRecord	fRouterFlags[8];
+			int32				fPublishedRaFlags;
 };
 
 

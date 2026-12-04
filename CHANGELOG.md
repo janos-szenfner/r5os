@@ -9,6 +9,20 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-04 - Network: DHCPv6 follows router advertisement flags
+
+- Problem: net_server sent DHCPv6 Solicit and Information-Request packets even
+  on router-less or SLAAC-only links, and one router with different flags could
+  interrupt a lease exchange started because of another router.
+- Change: DHCPv6 now waits for router advertisement state, uses stateless
+  information requests for M=0/O=1, starts address solicitation only when a
+  active router sets M=1, combines the flags of active routers, and keeps an
+  installed lease on its renewal/rebinding schedule until its valid lifetime
+  ends.
+- Tested: `SLAACClient.cpp`, `DHCPv6Client.cpp`, and `AutoconfigLooper.cpp`
+  cross-compiled for x86_64. Not booted; real LAN router-advertisement cases
+  are not runtime-tested yet.
+
 ## 2026-12-04 - app_server: a very wide bitmap no longer writes past its buffer
 
 - Problem: after the RenkuOS import (#4862), `BitmapManager::CreateBitmap()` still

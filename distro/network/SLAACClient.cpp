@@ -7,6 +7,9 @@
 
 #include "SLAACClient.h"
 #include "IPv6Dad.h"
+#include "DHCPv6Client.h"
+
+#include <Autolock.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -48,13 +51,17 @@ SLAACClient::SLAACClient(BMessenger target, const char* device)
 	fWakeRead(-1),
 	fWakeWrite(-1),
 	fStop(0),
+	fDHCPv6Lock("slaac dhcpv6"),
+	fDHCPv6Client(NULL),
 	fHaveMAC(false),
 	fHaveDefaultRoute(false),
-	fRouterUntil(0)
+	fRouterUntil(0),
+	fPublishedRaFlags(-1)
 {
 	memset(fMAC, 0, sizeof(fMAC));
 	memset(&fDefaultGateway, 0, sizeof(fDefaultGateway));
 	memset(fPrefixes, 0, sizeof(fPrefixes));
+	memset(fRouterFlags, 0, sizeof(fRouterFlags));
 
 	int pipeFds[2];
 	if (pipe(pipeFds) == 0) {
@@ -116,6 +123,14 @@ SLAACClient::~SLAACClient()
 		close(fWakeWrite);
 	fWakeRead = -1;
 	fWakeWrite = -1;
+}
+
+
+void
+SLAACClient::SetDHCPv6Client(DHCPv6Client* client)
+{
+	BAutolock lock(fDHCPv6Lock);
+	fDHCPv6Client = client;
 }
 
 
@@ -423,6 +438,105 @@ SLAACClient::_ExpirePrefixes()
 
 
 void
+SLAACClient::_ExpireRouterFlags()
+{
+	bool expired = false;
+	bigtime_t now = system_time();
+	for (int32 i = 0; i < 8; i++) {
+		if (fRouterFlags[i].inUse && now >= fRouterFlags[i].validUntil) {
+			fRouterFlags[i].inUse = false;
+			expired = true;
+		}
+	}
+	if (expired)
+		_PublishRouterFlags();
+}
+
+
+void
+SLAACClient::_UpdateRouterFlags(const sockaddr_in6& from, uint32 ifIndex,
+	uint16 lifetime, bool managed, bool other)
+{
+	in6_addr address = from.sin6_addr;
+	uint32 scope = from.sin6_scope_id;
+	if (scope == 0 && IN6_IS_ADDR_LINKLOCAL(&address))
+		scope = ifIndex;
+
+	RouterFlagsRecord* slot = NULL;
+	RouterFlagsRecord* empty = NULL;
+	RouterFlagsRecord* oldest = NULL;
+	for (int32 i = 0; i < 8; i++) {
+		RouterFlagsRecord& record = fRouterFlags[i];
+		if (record.inUse && record.scope == scope
+			&& memcmp(&record.address, &address, sizeof(address)) == 0) {
+			slot = &record;
+			break;
+		}
+		if (!record.inUse && empty == NULL)
+			empty = &record;
+		if (oldest == NULL || !oldest->inUse
+			|| (record.inUse && record.validUntil < oldest->validUntil))
+			oldest = &record;
+	}
+	if (slot == NULL && lifetime == 0)
+		return;
+	if (slot == NULL)
+		slot = empty != NULL ? empty : oldest;
+	if (slot == NULL)
+		return;
+
+	if (lifetime == 0) {
+		// A zero router lifetime withdraws that router's contribution. The
+		// flags are ORed across the routers that remain active.
+		slot->inUse = false;
+	} else {
+		slot->address = address;
+		slot->scope = scope;
+		slot->validUntil = system_time() + (bigtime_t)lifetime * 1000000;
+		slot->managed = managed;
+		slot->other = other;
+		slot->inUse = true;
+	}
+	_PublishRouterFlags();
+}
+
+
+void
+SLAACClient::_PublishRouterFlags()
+{
+	bool seen = false;
+	bool managed = false;
+	bool other = false;
+	bigtime_t now = system_time();
+	for (int32 i = 0; i < 8; i++) {
+		RouterFlagsRecord& record = fRouterFlags[i];
+		if (!record.inUse)
+			continue;
+		if (now >= record.validUntil) {
+			record.inUse = false;
+			continue;
+		}
+		seen = true;
+		managed |= record.managed;
+		other |= record.other;
+	}
+
+	// Bit 0/1 are the combined Managed/Other flags. Bit 2 records that at
+	// least one router advertisement is active; zero means no usable RA state.
+	int32 flags = seen ? 4 | (managed ? 1 : 0) | (other ? 2 : 0) : 0;
+	if (flags == fPublishedRaFlags)
+		return;
+	fPublishedRaFlags = flags;
+	// Keep the lock while calling into the client. AutoconfigLooper clears
+	// this pointer before deleting the client; the lock makes that ordered
+	// instead of leaving a use-after-free race with this worker thread.
+	BAutolock lock(fDHCPv6Lock);
+	if (fDHCPv6Client != NULL)
+		fDHCPv6Client->SetRouterAdvertisementFlags(seen, managed, other);
+}
+
+
+void
 SLAACClient::_WithdrawPrefix(PrefixRecord& record)
 {
 	BNetworkInterface interface(Device());
@@ -643,6 +757,7 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 	uint8 raFlags = ra->nd_ra_flags_reserved;
 	bool managed = (raFlags & ND_RA_FLAG_MANAGED) != 0;
 	bool other = (raFlags & ND_RA_FLAG_OTHER) != 0;
+	_UpdateRouterFlags(from, ifIndex, lifetime, managed, other);
 
 	while (option + 2 <= end) {
 		uint8 type = option[0];
@@ -781,6 +896,7 @@ SLAACClient::_Run()
 
 	while (!_Stopped()) {
 		_ExpirePrefixes();
+		_ExpireRouterFlags();
 		bigtime_t now = system_time();
 		if (now >= nextSolicit && (!configured || solicits < kMaxSolicits)) {
 			_SendSolicit(socket, ifIndex);
