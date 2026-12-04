@@ -9,6 +9,23 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-04 - Network: SLAAC uses stable privacy addresses
+
+- Problem: IPv6 SLAAC addresses exposed the interface MAC address in the
+  interface identifier, and one duplicate-address probe failure stopped the
+  address without trying a different identifier.
+- Change: net_server now keeps a system-local random key in
+  `/system/settings/network/ipv6_privacy_key`, creates it atomically, and uses
+  it for RFC 7217-style stable privacy interface identifiers. Reserved
+  interface identifiers are skipped and up to three DAD counter values are
+  tried. If the key cannot be created, SLAAC keeps the previous EUI-64 fallback
+  and does not retry the identical address.
+- Tested: `SLAACClient.cpp`, `IPv6Dad.cpp`, `DHCPv6Client.cpp`, and
+  `MdnsService.cpp` compiled in the x86_64 net_server jam target. The final
+  link did not complete in the test tree because the existing unrelated
+  x86_64 `r5_round.c` libroot target failed first. Not booted; stable-address
+  persistence and DAD collision behavior are not runtime-tested yet.
+
 ## 2026-12-04 - app_server: a very wide bitmap no longer writes past its buffer
 
 - Problem: after the RenkuOS import (#4862), `BitmapManager::CreateBitmap()` still

@@ -1,0 +1,44 @@
+SubDir HAIKU_TOP src servers net ;
+
+# R5OS modifications in this file are MIT, like the original work. They are
+# wrapped in SPDX-Snippet markers.
+
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+# SPDX-License-Identifier: MIT
+UsePrivateHeaders app net shared storage libroot ;
+# SPDX-SnippetEnd
+
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_wlan ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers os add-ons network_settings ]
+	: true ;
+
+#UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel network ppp shared libppp headers ] ;
+#UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel network ppp shared libkernelppp headers ] ;
+#UseHeaders [ FDirName $(HAIKU_TOP) src tests kits net DialUpPreflet ] ;
+
+SubDirCcFlags $(defines) ;
+SubDirC++Flags $(defines) ;
+
+AddResources net_server : net_server.rdef ;
+
+Application net_server :
+	NetServer.cpp
+	AutoconfigClient.cpp
+	AutoconfigLooper.cpp
+	DHCPClient.cpp
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+# SPDX-License-Identifier: MIT
+	SLAACClient.cpp
+	IPv6Dad.cpp
+	DHCPv6Client.cpp
+	MdnsService.cpp
+# SPDX-SnippetEnd
+	Services.cpp
+
+	: be network bnetapi [ TargetLibstdc++ ] shared
+	# for PPP
+	#libppp.a
+;
