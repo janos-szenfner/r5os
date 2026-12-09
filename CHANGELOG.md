@@ -10,6 +10,23 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-08 - Drivers: virtio-mmio bus-manager transport and queue sizes
+
+- Problem: virtio-mmio still used a standalone legacy implementation with
+  32-bit feature negotiation, incomplete queue operations, and incorrect
+  legacy/modern queue programming. The virtio bus manager and transports
+  also did not tell devices when a driver requested a virtqueue smaller
+  than the device maximum.
+- What changed: virtio-mmio is now a virtio bus-manager transport, keeping
+  FDT and ACPI discovery while sharing feature negotiation, virtqueue
+  memory management, interrupt dispatch, and the device interface. The
+  transport interface carries the requested ring size; modern PCI and mmio
+  program that size, while mmio legacy uses the matching contiguous ring
+  layout. Ported from RenkuOS PR #1030.
+- Test: AMD64 `jam -q -j4 virtio_mmio virtio_pci virtio` passed. No ARM64
+  or QEMU boot in R5; qemu-system-aarch64 evidence exists only in the
+  original RenkuOS PR.
+
 ## 2026-12-09 - IOMMU: round 2 passes on the reference machine (#4719)
 
 - **What ran:** the IOMMU stick of 9 Dec (round 2 code from #5079, planted with `scripts/plant-iommu-stick.sh` from #5088) on the reference machine with the MT7922 Wi-Fi card. Logs: `generated/boot-5625u-61/` (`iommu-stick/boot1`, `iommu-stick/boot2`).
