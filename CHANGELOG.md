@@ -10,6 +10,20 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-08 - Drivers: modern virtio PCI feature and queue writes
+
+- Problem: modern virtio PCI wrote accepted feature bits through the
+  read-only device-feature registers, so `VIRTIO_F_VERSION_1` and transport
+  features did not necessarily reach the device. Queue addresses were also
+  written as single 64-bit MMIO accesses instead of the low/high 32-bit
+  register pair required by the virtio common-configuration layout.
+- What changed: accepted features now use `driver_feature_select` and
+  `driver_feature`, legacy feature writes are explicitly truncated to 32
+  bits, and modern queue descriptor/available/used addresses use paired
+  32-bit writes. Ported from RenkuOS PR #1028.
+- Test: AMD64 `jam -q -j4 virtio_pci` passed. No modern-only QEMU boot in
+  R5; QEMU evidence exists only in the original RenkuOS PR.
+
 ## 2026-12-09 - IOMMU: round 2 passes on the reference machine (#4719)
 
 - **What ran:** the IOMMU stick of 9 Dec (round 2 code from #5079, planted with `scripts/plant-iommu-stick.sh` from #5088) on the reference machine with the MT7922 Wi-Fi card. Logs: `generated/boot-5625u-61/` (`iommu-stick/boot1`, `iommu-stick/boot2`).
