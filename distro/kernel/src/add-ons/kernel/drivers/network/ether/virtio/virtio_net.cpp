@@ -327,6 +327,11 @@ virtio_net_init_device(void* _info, void** _cookie)
 		return status;
 	}
 
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 Janos Szenfner
+	// SPDX-License-Identifier: MIT
+	bool interruptsSetup = false;
+	// SPDX-SnippetEnd
 	char* rxBuffer;
 	char* txBuffer;
 
@@ -436,6 +441,11 @@ virtio_net_init_device(void* _info, void** _cookie)
 		ERROR("interrupt setup failed (%s)\n", strerror(status));
 		goto err7;
 	}
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 Janos Szenfner
+	// SPDX-License-Identifier: MIT
+	interruptsSetup = true;
+	// SPDX-SnippetEnd
 
 	status = info->virtio->queue_setup_interrupt(info->rxQueues[0],
 		virtio_net_rxDone, info);
@@ -464,6 +474,12 @@ virtio_net_init_device(void* _info, void** _cookie)
 	return B_OK;
 
 err7:
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 Janos Szenfner
+	// SPDX-License-Identifier: MIT
+	if (interruptsSetup)
+		info->virtio->free_interrupts(info->virtio_device);
+	// SPDX-SnippetEnd
 	mutex_destroy(&info->rxLock);
 	mutex_destroy(&info->txLock);
 err6:
@@ -484,6 +500,11 @@ err1:
 	delete[] info->txQueues;
 	delete[] info->rxSizes;
 	delete[] info->txSizes;
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 Janos Szenfner
+	// SPDX-License-Identifier: MIT
+	info->virtio->free_queues(info->virtio_device);
+	// SPDX-SnippetEnd
 	return status;
 }
 

@@ -10,6 +10,18 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-08 - Drivers: virtio-net unwinds initialization failures
+
+- Problem: if virtio-net device initialization failed after queue or
+  interrupt setup, the driver could return without releasing those
+  resources.
+- What changed: failure paths now free interrupts that were set up, destroy
+  the initialized mutexes, and return the virtqueues to the virtio bus
+  manager. Ported from RenkuOS PR #1061.
+- Test: AMD64 `jam -q -j4 virtio_net` passed. No QEMU boot and no forced
+  initialization-failure runtime test in R5; QEMU evidence exists only in
+  the original RenkuOS PR.
+
 ## 2026-12-09 - IOMMU: round 2 passes on the reference machine (#4719)
 
 - **What ran:** the IOMMU stick of 9 Dec (round 2 code from #5079, planted with `scripts/plant-iommu-stick.sh` from #5088) on the reference machine with the MT7922 Wi-Fi card. Logs: `generated/boot-5625u-61/` (`iommu-stick/boot1`, `iommu-stick/boot2`).
