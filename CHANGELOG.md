@@ -10,6 +10,20 @@ Older entries are in `docs/changelog/`, one file per ISO week (Monday to Sunday)
 - [2026-W44](docs/changelog/2026-W44.md): 2026-10-26 to 2026-11-01, 2 entries
 <!-- changelog-archive: end -->
 
+## 2026-12-08 - Drivers: virtio-block validates device configuration
+
+- Problem: the virtio-block driver trusted device-provided logical block
+  sizes, topology exponents, segment counts and capacity arithmetic. It
+  could panic during initialization, overflow sizes, or leave queues,
+  interrupts, the scheduler and DMA resources behind after a failure.
+- What changed: the driver now validates the configuration, caps segments
+  to the allocated virtqueue, refuses dynamic logical-block-size changes,
+  avoids capacity multiplication overflow, and unwinds initialization and
+  removal failures. x86_64 packaging was already enabled in R5, so only the
+  driver hardening is ported. Ported from RenkuOS PR #1027.
+- Test: AMD64 `jam -q -j4 virtio_block` passed. No QEMU boot or storage
+  stress test in R5; QEMU evidence exists only in the original RenkuOS PR.
+
 ## 2026-12-09 - IOMMU: round 2 passes on the reference machine (#4719)
 
 - **What ran:** the IOMMU stick of 9 Dec (round 2 code from #5079, planted with `scripts/plant-iommu-stick.sh` from #5088) on the reference machine with the MT7922 Wi-Fi card. Logs: `generated/boot-5625u-61/` (`iommu-stick/boot1`, `iommu-stick/boot2`).
